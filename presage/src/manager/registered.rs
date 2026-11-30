@@ -1950,7 +1950,15 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<(), Error<S::Error>> {
         self.edit_contact_for_publish(&service_id, |contact| contact.blocked = blocked)
             .await?;
-        self.send_blocked_sync().await
+        // The block is in effect once it is stored, and the storage service
+        // carries it to our other devices. The `Blocked` sync only gets it there
+        // sooner, as Signal-Android's separate MultiDeviceBlockedUpdateJob does,
+        // so its failure must not report a block that already applies as failed:
+        // a caller undoing it would leave the store and its own view disagreeing.
+        if let Err(error) = self.send_blocked_sync().await {
+            warn!(%error, "could not send the blocked-list sync; the storage service will carry the change");
+        }
+        Ok(())
     }
 
     /// Set a chat's mute expiry (ms since epoch; `0` unmutes, `i64::MAX` is
