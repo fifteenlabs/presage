@@ -1845,8 +1845,6 @@ impl<S: Store> Manager<S, Registered> {
 
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
-        // Receipts and most syncs must not wake the recipient's phone; see
-        // `ContentBody::is_urgent` for the rule the official clients follow.
         let urgent = content_body.is_urgent();
         sender
             .send_message(
