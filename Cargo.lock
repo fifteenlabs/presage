@@ -2802,7 +2802,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/fifteenlabs/libsignal-service-rs?rev=73174a1da0026b99bb0ff208bfbf8fcecbddb730#73174a1da0026b99bb0ff208bfbf8fcecbddb730"
+source = "git+https://github.com/fifteenlabs/libsignal-service-rs?rev=c61ce8aa4f7d1e34aa4dcd4cfbc3566a4f10f632#c61ce8aa4f7d1e34aa4dcd4cfbc3566a4f10f632"
 dependencies = [
  "aes 0.9.1",
  "aes-gcm",
@@ -4546,6 +4546,7 @@ dependencies = [
  "base64",
  "bytes",
  "cfg-if",
+ "chrono",
  "crc",
  "crossbeam-queue",
  "either",
@@ -4620,6 +4621,7 @@ dependencies = [
  "bitflags 2.13.1",
  "byteorder",
  "bytes",
+ "chrono",
  "crc",
  "digest 0.11.3",
  "dotenvy",
@@ -4648,6 +4650,7 @@ dependencies = [
  "base64",
  "bitflags 2.13.1",
  "byteorder",
+ "chrono",
  "crc",
  "dotenvy",
  "etcetera",
@@ -4681,6 +4684,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488e99c397a62007e4229aec669a179816339afc6d2620ca6fa420dbee2e982c"
 dependencies = [
  "atoi",
+ "chrono",
  "flume",
  "form_urlencoded",
  "futures-channel",
