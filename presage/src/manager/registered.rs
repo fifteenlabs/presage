@@ -4110,7 +4110,7 @@ async fn save_message<S: Store>(
             ..
         }) => Some(message),
         ContentBody::SynchronizeMessage(msg) => {
-            debug!(
+            trace!(
                 ?msg,
                 "skipping saving sync message without interesting fields"
             );
