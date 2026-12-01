@@ -4086,21 +4086,19 @@ enum GroupRef<'a> {
 /// holds the signed `group_change` the recipients apply, and stamping over
 /// it would drop the change. An edit carries its data message inside.
 fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes, revision: u32) {
-    let message = match body {
-        ContentBody::DataMessage(message)
-        | ContentBody::EditMessage(EditMessage {
-            data_message: Some(message),
-            ..
-        }) => message,
-        _ => return,
+    let (ContentBody::DataMessage(message)
+    | ContentBody::EditMessage(EditMessage {
+        data_message: Some(message),
+        ..
+    })) = body
+    else {
+        return;
     };
-    if message.group_v2.is_none() {
-        message.group_v2 = Some(GroupContextV2 {
-            master_key: Some(master_key.to_vec()),
-            revision: Some(revision),
-            group_change: None,
-        });
-    }
+    message.group_v2.get_or_insert_with(|| GroupContextV2 {
+        master_key: Some(master_key.to_vec()),
+        revision: Some(revision),
+        group_change: None,
+    });
 }
 
 fn named_group(body: &ContentBody) -> Option<GroupRef<'_>> {
@@ -5127,10 +5125,14 @@ mod tests {
         fn a_message_without_a_group_context_gets_the_group() {
             let mut body = ContentBody::DataMessage(DataMessage::default());
             stamp_group_context(&mut body, &GROUP, 5);
-            let context = context(&body).expect("stamped");
-            assert_eq!(context.master_key.as_deref(), Some(GROUP.as_slice()));
-            assert_eq!(context.revision, Some(5));
-            assert_eq!(context.group_change, None);
+            assert_eq!(
+                context(&body),
+                Some(&GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(5),
+                    group_change: None,
+                })
+            );
         }
 
         #[test]
