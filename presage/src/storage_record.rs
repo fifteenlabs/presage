@@ -44,6 +44,8 @@ const ACCOUNT_RECORD_TYPING_INDICATORS: u32 = 8;
 const ACCOUNT_RECORD_PHONE_NUMBER_SHARING_MODE: u32 = 12;
 /// `AccountRecord.unlistedPhoneNumber`.
 const ACCOUNT_RECORD_UNLISTED_PHONE_NUMBER: u32 = 13;
+/// `AccountRecord.storiesDisabled`.
+const ACCOUNT_RECORD_STORIES_DISABLED: u32 = 29;
 /// `AccountRecord.storyViewReceiptsEnabled`.
 const ACCOUNT_RECORD_STORY_VIEW_RECEIPTS: u32 = 30;
 /// `OptionalBool.ENABLED`.
@@ -571,6 +573,15 @@ pub fn account_story_view_receipts(record: &[u8]) -> Result<Option<bool>, EditEr
             OPTIONAL_BOOL_DISABLED => Some(false),
             _ => None,
         },
+    )
+}
+
+/// Read `AccountRecord.storiesDisabled` out of an encoded `StorageRecord`.
+pub fn account_stories_disabled(record: &[u8]) -> Result<bool, EditError> {
+    record_bool_field(
+        record,
+        STORAGE_RECORD_ACCOUNT,
+        ACCOUNT_RECORD_STORIES_DISABLED,
     )
 }
 
@@ -1559,6 +1570,13 @@ mod account_tests {
             ..Default::default()
         });
         assert!(account_keep_muted_chats_archived(&keep_muted).unwrap());
+
+        let stories_off = encode(AccountRecord {
+            stories_disabled: true,
+            ..Default::default()
+        });
+        assert!(account_stories_disabled(&stories_off).unwrap());
+        assert!(!account_stories_disabled(&encode(AccountRecord::default())).unwrap());
 
         let profile = set_account_profile(
             &encode(AccountRecord::default()),

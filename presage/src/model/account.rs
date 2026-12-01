@@ -16,8 +16,9 @@ use libsignal_service::protocol::ServiceId;
 
 use crate::storage_record::{
     account_keep_muted_chats_archived, account_note_to_self_archived, account_phone_number_sharing,
-    account_pinned_conversations, account_read_receipts, account_story_view_receipts,
-    account_typing_indicators, account_unlisted_phone_number, StorageRecordEditError,
+    account_pinned_conversations, account_read_receipts, account_stories_disabled,
+    account_story_view_receipts, account_typing_indicators, account_unlisted_phone_number,
+    StorageRecordEditError,
 };
 use crate::store::Thread;
 
@@ -157,6 +158,10 @@ pub struct AccountSettings {
     /// otherwise, as Signal-Desktop's `areStoryViewReceiptsEnabled` resolves
     /// it. Read only: the story settings are not offered here.
     pub story_view_receipts: bool,
+    /// Whether the account sends and receives stories: `storiesDisabled` is
+    /// unset. Signal-Desktop stops asking the server for stories and hides
+    /// them when it is set. Read only.
+    pub stories: bool,
 }
 
 impl AccountSettings {
@@ -169,6 +174,7 @@ impl AccountSettings {
             phone_number_sharing: account_phone_number_sharing(record)?,
             discoverable_by_phone_number: !account_unlisted_phone_number(record)?,
             story_view_receipts: account_story_view_receipts(record)?.unwrap_or(read_receipts),
+            stories: !account_stories_disabled(record)?,
         })
     }
 }
@@ -280,8 +286,27 @@ mod tests {
                 phone_number_sharing: false,
                 discoverable_by_phone_number: true,
                 story_view_receipts: false,
+                stories: true,
             }
         );
+    }
+
+    #[test]
+    fn stories_are_on_unless_the_record_disables_them() {
+        use libsignal_service::proto::{storage_record::Record, AccountRecord, StorageRecord};
+
+        let stories = |stories_disabled| {
+            let record = StorageRecord {
+                record: Some(Record::Account(AccountRecord {
+                    stories_disabled,
+                    ..Default::default()
+                })),
+            }
+            .encode_to_vec();
+            AccountSettings::from_record(&record).unwrap().stories
+        };
+        assert!(stories(false));
+        assert!(!stories(true));
     }
 
     #[test]
