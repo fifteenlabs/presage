@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,6 +124,9 @@ pub struct Registered {
     pub(crate) unidentified_push_service: OnceLock<PushService>,
     pub(crate) identified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Identified>>>>,
     pub(crate) unidentified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Unidentified>>>>,
+    /// The `X-Signal-Receive-Stories` value the identified websocket was
+    /// opened with. The server reads it once, when the socket connects.
+    receives_stories: Arc<AtomicBool>,
     pub(crate) unidentified_sender_certificate: Arc<Mutex<Option<SenderCertificate>>>,
     /// Shared by every cipher and sender this manager builds — and, since
     /// `Manager` clones share `state`, by every clone of it. That sharing is
@@ -153,6 +157,7 @@ impl Registered {
             unidentified_push_service: Default::default(),
             identified_websocket: Default::default(),
             unidentified_websocket: Default::default(),
+            receives_stories: Arc::new(AtomicBool::new(true)),
             unidentified_sender_certificate: Default::default(),
             session_locks: Default::default(),
             profile_key: Arc::new(std::sync::RwLock::new(data.profile_key)),
@@ -302,7 +307,11 @@ impl<S: Store> Manager<S, Registered> {
         {
             Some(ws) => Ok(ws.clone()),
             None => {
-                let headers = &[("X-Signal-Receive-Stories", "true")];
+                let receives_stories = self.stories_enabled().await;
+                let headers = &[(
+                    "X-Signal-Receive-Stories",
+                    if receives_stories { "true" } else { "false" },
+                )];
                 let ws = self
                     .identified_push_service()
                     .ws(
@@ -313,11 +322,34 @@ impl<S: Store> Manager<S, Registered> {
                     )
                     .await?;
                 identified_ws.replace(ws.clone());
-                debug!("initialized identified websocket");
+                self.state
+                    .receives_stories
+                    .store(receives_stories, Ordering::Relaxed);
+                debug!(receives_stories, "initialized identified websocket");
 
                 Ok(ws)
             }
         }
+    }
+
+    /// Whether the account wants stories: true until a storage sync has read
+    /// an account record that says `storiesDisabled`.
+    async fn stories_enabled(&self) -> bool {
+        match self.account_settings().await {
+            Ok(settings) => settings.is_none_or(|settings| settings.stories),
+            Err(error) => {
+                warn!(%error, "could not read the account settings; asking for stories");
+                true
+            }
+        }
+    }
+
+    /// Whether the identified websocket asked the server for stories when it
+    /// connected. The server only reads that header on connect, so when the
+    /// account's [stories setting](crate::model::account::AccountSettings::stories) no longer matches
+    /// it, the receive stream has to reconnect for the change to take effect.
+    pub fn receives_stories(&self) -> bool {
+        self.state.receives_stories.load(Ordering::Relaxed)
     }
 
     /// An [`AccountManager`] for our own account, on the identified websocket.
