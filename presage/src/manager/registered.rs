@@ -1881,6 +1881,7 @@ impl<S: Store> Manager<S, Registered> {
 
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
+        let urgent = content_body.is_urgent();
         sender
             .send_message(
                 &recipient,
@@ -1889,7 +1890,7 @@ impl<S: Store> Manager<S, Registered> {
                 timestamp,
                 include_pni_signature,
                 online_only,
-                true,
+                urgent,
             )
             .await?;
 
@@ -1904,7 +1905,7 @@ impl<S: Store> Manager<S, Registered> {
                 // Note: Currently no way to get the timestamp the server received the message; just use our timestamp as a fallback.
                 server_timestamp: chrono::Utc.timestamp_millis_opt(timestamp as i64).unwrap(),
                 server_delivered_timestamp: None,
-                urgent: true,
+                urgent,
                 needs_receipt: false,
                 unidentified_sender: false,
                 was_plaintext: false,
@@ -2291,13 +2292,14 @@ impl<S: Store> Manager<S, Registered> {
         }
 
         let online_only = false;
+        let urgent = content_body.is_urgent();
         let results = sender
             .send_message_to_group(
                 &recipients,
                 content_body.clone(),
                 timestamp,
                 online_only,
-                true,
+                urgent,
             )
             .await;
 
@@ -2332,7 +2334,7 @@ impl<S: Store> Manager<S, Registered> {
                 // Note: Currently no way to get the timestamp the server received the message; just use our timestamp as a fallback.
                 server_timestamp: chrono::Utc.timestamp_millis_opt(timestamp as i64).unwrap(),
                 server_delivered_timestamp: None,
-                urgent: true,
+                urgent,
                 needs_receipt: false, // TODO: this is just wrong
                 unidentified_sender: false,
                 was_plaintext: false,
