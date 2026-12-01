@@ -1306,6 +1306,26 @@ impl<S: Store> Manager<S, Registered> {
                             };
                             match opened {
                                 Ok(Some(content)) => {
+                                    // Before anything is saved, yielded or acknowledged, so a
+                                    // blocked contact gets no delivery receipt and the client
+                                    // never shows, counts or downloads what they sent.
+                                    match is_blocked_content(&state.store, &content).await {
+                                        Ok(true) => {
+                                            debug!(
+                                                sender = %content.metadata.sender.service_id_string(),
+                                                timestamp = content.metadata.client_timestamp.timestamp_millis(),
+                                                "dropping a message from a blocked contact or in a blocked group"
+                                            );
+                                            continue;
+                                        }
+                                        Ok(false) => {}
+                                        // Dropping is permanent, so a store we cannot read must not
+                                        // lose a message: process it as if nothing were blocked.
+                                        Err(error) => {
+                                            warn!(%error, "could not read blocked state; processing the message")
+                                        }
+                                    }
+
                                     if let ContentBody::DecryptionErrorMessage(e) = &content.body {
                                         error!(
                                             error = ?e,
@@ -1671,6 +1691,22 @@ impl<S: Store> Manager<S, Registered> {
                                         original,
                                     }) = retry
                                     {
+                                        // A retry request would ask a blocked contact to send the
+                                        // message again, as Desktop's "Error from blocked sender;
+                                        // no further processing" avoids. Unreadable state asks anyway.
+                                        let blocked = is_blocked_sender(&state.store, &sender)
+                                            .await
+                                            .unwrap_or_else(|error| {
+                                                warn!(%error, "could not read blocked state; asking for a resend");
+                                                false
+                                            });
+                                        if blocked {
+                                            debug!(
+                                                sender = %sender.service_id_string(),
+                                                "not asking a blocked contact to resend a message we could not decrypt"
+                                            );
+                                            continue;
+                                        }
                                         return Some((
                                             Received::DecryptionError {
                                                 sender,
@@ -1915,7 +1951,15 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<(), Error<S::Error>> {
         self.edit_contact_for_publish(&service_id, |contact| contact.blocked = blocked)
             .await?;
-        self.send_blocked_sync().await
+        // The block is in effect once it is stored, and the storage service
+        // carries it to our other devices. The `Blocked` sync only gets it there
+        // sooner, as Signal-Android's separate MultiDeviceBlockedUpdateJob does,
+        // so its failure must not report a block that already applies as failed:
+        // a caller undoing it would leave the store and its own view disagreeing.
+        if let Err(error) = self.send_blocked_sync().await {
+            warn!(%error, "could not send the blocked-list sync; the storage service will carry the change");
+        }
+        Ok(())
     }
 
     /// Set a chat's mute expiry (ms since epoch; `0` unmutes, `i64::MAX` is
@@ -3950,6 +3994,140 @@ async fn download_sticker<C: ContentsStore>(
 /// Save a message into the store.
 /// Note that `override_thread` can be used to specify the thread the message will be stored in.
 /// This is required when storing outgoing messages, as in this case the appropriate storage place cannot be derived from the message itself.
+/// Whether the receive loop drops this message because its sender, or the
+/// group it belongs to, is blocked. The rules are [`ignores_blocked`]; this
+/// looks up what they need.
+///
+/// Blocked state is the `blocked` flag on the contact and group rows, the
+/// same flags the storage service publishes. The contact is looked up by the
+/// sender's service id as the envelope names it.
+async fn is_blocked_content<S: Store>(
+    store: &S,
+    content: &Content,
+) -> Result<bool, S::ContentsStoreError> {
+    if !matches!(
+        content.body,
+        ContentBody::DataMessage(_)
+            | ContentBody::EditMessage(_)
+            | ContentBody::CallMessage(_)
+            | ContentBody::TypingMessage(_)
+            | ContentBody::StoryMessage(_)
+    ) {
+        return Ok(false);
+    }
+
+    let sender_blocked = is_blocked_sender(store, &content.metadata.sender).await?;
+    let group_blocked = match named_group(&content.body) {
+        Some(GroupRef::MasterKey(key)) => group_by_master_key(store, Some(key))
+            .await?
+            .map(|group| group.blocked),
+        Some(GroupRef::Id(id)) => match <&[u8; 32]>::try_from(id).ok() {
+            Some(id) => match store.group_by_group_id(id).await? {
+                Some(master_key) => store.group(master_key).await?.map(|group| group.blocked),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    };
+    Ok(ignores_blocked(
+        &content.body,
+        sender_blocked,
+        group_blocked,
+    ))
+}
+
+/// The group a message belongs to, as the message names it: data, edit and
+/// story messages carry the master key, typing messages only the group id.
+#[derive(Debug, PartialEq, Eq)]
+enum GroupRef<'a> {
+    MasterKey(&'a [u8]),
+    Id(&'a [u8]),
+}
+
+fn named_group(body: &ContentBody) -> Option<GroupRef<'_>> {
+    match body {
+        ContentBody::DataMessage(message)
+        | ContentBody::EditMessage(EditMessage {
+            data_message: Some(message),
+            ..
+        }) => message
+            .group_v2
+            .as_ref()?
+            .master_key
+            .as_deref()
+            .map(GroupRef::MasterKey),
+        ContentBody::StoryMessage(story) => story
+            .group
+            .as_ref()?
+            .master_key
+            .as_deref()
+            .map(GroupRef::MasterKey),
+        ContentBody::TypingMessage(typing) => typing.group_id.as_deref().map(GroupRef::Id),
+        _ => None,
+    }
+}
+
+/// Signal-Android's `MessageContentProcessor.shouldIgnore`, on what we know
+/// about the sender and the group. `group_blocked` is `None` when the message
+/// names no group, or one we don't know.
+///
+/// - A data or edit message is dropped in a blocked group, and from a blocked
+///   sender. The exception is a group update that carries a signed group
+///   change: it is kept even from a member we blocked, so the group's
+///   membership and settings stay current. In a group we don't know yet, only
+///   the sender counts.
+/// - A call message is dropped from a blocked sender.
+/// - A typing message is dropped from a blocked sender, and in a blocked group.
+/// - A story is dropped in a blocked group, and from a blocked sender.
+/// - Everything else (sync messages, receipts, retry requests, sender key
+///   distribution) is always processed.
+fn ignores_blocked(body: &ContentBody, sender_blocked: bool, group_blocked: Option<bool>) -> bool {
+    match body {
+        ContentBody::DataMessage(message)
+        | ContentBody::EditMessage(EditMessage {
+            data_message: Some(message),
+            ..
+        }) => match group_blocked {
+            Some(true) => true,
+            Some(false) => {
+                let signed_change = message
+                    .group_v2
+                    .as_ref()
+                    .is_some_and(|context| context.group_change.is_some());
+                sender_blocked && !signed_change
+            }
+            None => sender_blocked,
+        },
+        ContentBody::CallMessage(_) => sender_blocked,
+        ContentBody::TypingMessage(_) | ContentBody::StoryMessage(_) => {
+            sender_blocked || group_blocked == Some(true)
+        }
+        _ => false,
+    }
+}
+
+async fn is_blocked_sender<S: Store>(
+    store: &S,
+    sender: &ServiceId,
+) -> Result<bool, S::ContentsStoreError> {
+    Ok(store
+        .contact_by_id(sender)
+        .await?
+        .is_some_and(|contact| contact.blocked))
+}
+
+async fn group_by_master_key<S: Store>(
+    store: &S,
+    master_key: Option<&[u8]>,
+) -> Result<Option<Group>, S::ContentsStoreError> {
+    let Some(master_key) = master_key.and_then(|key| GroupMasterKeyBytes::try_from(key).ok())
+    else {
+        return Ok(None);
+    };
+    store.group(master_key).await
+}
+
 async fn save_message<S: Store>(
     store: &mut S,
     identified_websocket: &mut websocket::SignalWebSocket<websocket::Identified>,
@@ -4869,5 +5047,135 @@ mod tests {
         assert!(group.is_member(other));
         assert_eq!(group.revision, 7);
         assert_eq!(group.title.as_deref(), Some("Book club"));
+    }
+
+    mod blocked {
+        use super::*;
+
+        use libsignal_service::proto::{ReceiptMessage, StoryMessage, TypingMessage};
+
+        const GROUP: [u8; 32] = [7; 32];
+
+        fn text() -> DataMessage {
+            DataMessage {
+                body: Some("hi".into()),
+                ..Default::default()
+            }
+        }
+
+        fn in_group(signed_change: bool) -> ContentBody {
+            ContentBody::DataMessage(DataMessage {
+                group_v2: Some(GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(2),
+                    group_change: signed_change.then(|| vec![1]),
+                }),
+                ..text()
+            })
+        }
+
+        fn edit(message: DataMessage) -> ContentBody {
+            ContentBody::EditMessage(EditMessage {
+                target_sent_timestamp: Some(1),
+                data_message: Some(message),
+            })
+        }
+
+        fn typing_in_group() -> ContentBody {
+            ContentBody::TypingMessage(TypingMessage {
+                group_id: Some(GROUP.to_vec()),
+                ..Default::default()
+            })
+        }
+
+        fn story_in_group() -> ContentBody {
+            ContentBody::StoryMessage(StoryMessage {
+                group: Some(GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        }
+
+        #[test]
+        fn everything_a_blocked_contact_sends_directly_is_dropped() {
+            for body in [
+                ContentBody::DataMessage(text()),
+                edit(text()),
+                ContentBody::CallMessage(Default::default()),
+                ContentBody::TypingMessage(Default::default()),
+                ContentBody::StoryMessage(Default::default()),
+            ] {
+                assert!(ignores_blocked(&body, true, None), "{body:?}");
+                assert!(!ignores_blocked(&body, false, None), "{body:?}");
+            }
+        }
+
+        #[test]
+        fn a_blocked_group_is_dropped_whoever_writes_in_it() {
+            for body in [
+                in_group(false),
+                in_group(true),
+                edit(DataMessage {
+                    group_v2: Some(GroupContextV2 {
+                        master_key: Some(GROUP.to_vec()),
+                        ..Default::default()
+                    }),
+                    ..text()
+                }),
+                typing_in_group(),
+                story_in_group(),
+            ] {
+                assert!(ignores_blocked(&body, false, Some(true)), "{body:?}");
+                assert!(!ignores_blocked(&body, false, Some(false)), "{body:?}");
+            }
+        }
+
+        #[test]
+        fn a_blocked_members_group_change_is_kept_and_the_rest_is_not() {
+            assert!(
+                !ignores_blocked(&in_group(true), true, Some(false)),
+                "dropping a signed group change leaves the group's state stale"
+            );
+            assert!(ignores_blocked(&in_group(false), true, Some(false)));
+            assert!(ignores_blocked(&typing_in_group(), true, Some(false)));
+            assert!(ignores_blocked(&story_in_group(), true, Some(false)));
+        }
+
+        #[test]
+        fn in_a_group_we_do_not_know_only_the_sender_counts() {
+            assert!(ignores_blocked(&in_group(true), true, None));
+            assert!(!ignores_blocked(&in_group(true), false, None));
+        }
+
+        #[test]
+        fn sync_messages_receipts_and_retry_requests_are_never_dropped() {
+            for body in [
+                ContentBody::ReceiptMessage(ReceiptMessage::default()),
+                ContentBody::SynchronizeMessage(SyncMessage::default()),
+                ContentBody::NullMessage(NullMessage::default()),
+            ] {
+                assert!(!ignores_blocked(&body, true, Some(true)), "{body:?}");
+            }
+        }
+
+        #[test]
+        fn the_group_is_named_by_master_key_or_by_id_as_the_message_carries_it() {
+            assert_eq!(
+                named_group(&in_group(false)),
+                Some(GroupRef::MasterKey(&GROUP))
+            );
+            assert_eq!(
+                named_group(&story_in_group()),
+                Some(GroupRef::MasterKey(&GROUP))
+            );
+            assert_eq!(named_group(&typing_in_group()), Some(GroupRef::Id(&GROUP)));
+            assert_eq!(named_group(&ContentBody::DataMessage(text())), None);
+            assert_eq!(
+                named_group(&ContentBody::CallMessage(Default::default())),
+                None
+            );
+        }
     }
 }
