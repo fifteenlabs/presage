@@ -2266,13 +2266,7 @@ impl<S: Store> Manager<S, Registered> {
             return Err(Error::UnknownGroup);
         };
 
-        if let ContentBody::DataMessage(message) = &mut content_body {
-            message.group_v2 = Some(GroupContextV2 {
-                master_key: Some(master_key_bytes.to_vec()),
-                revision: Some(group.revision),
-                group_change: None,
-            });
-        }
+        stamp_group_context(&mut content_body, &master_key_bytes, group.revision);
 
         let sender_certificate = self.sender_certificate().await?;
         let self_id = ServiceId::from(self_aci);
@@ -4053,6 +4047,30 @@ enum GroupRef<'a> {
     Id(&'a [u8]),
 }
 
+/// Give a group message the group's context when its caller left it out.
+///
+/// Signal-Android routes a data message without one to the sender's 1:1
+/// chat. A message that already carries a context keeps it: a group update
+/// holds the signed `group_change` the recipients apply, and stamping over
+/// it would drop the change. An edit carries its data message inside.
+fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes, revision: u32) {
+    let message = match body {
+        ContentBody::DataMessage(message)
+        | ContentBody::EditMessage(EditMessage {
+            data_message: Some(message),
+            ..
+        }) => message,
+        _ => return,
+    };
+    if message.group_v2.is_none() {
+        message.group_v2 = Some(GroupContextV2 {
+            master_key: Some(master_key.to_vec()),
+            revision: Some(revision),
+            group_change: None,
+        });
+    }
+}
+
 fn named_group(body: &ContentBody) -> Option<GroupRef<'_>> {
     match body {
         ContentBody::DataMessage(message)
@@ -5055,6 +5073,58 @@ mod tests {
         assert!(group.is_member(other));
         assert_eq!(group.revision, 7);
         assert_eq!(group.title.as_deref(), Some("Book club"));
+    }
+
+    mod group_context {
+        use super::*;
+
+        const GROUP: GroupMasterKeyBytes = [7; 32];
+
+        fn context(body: &ContentBody) -> Option<&GroupContextV2> {
+            match body {
+                ContentBody::DataMessage(message)
+                | ContentBody::EditMessage(EditMessage {
+                    data_message: Some(message),
+                    ..
+                }) => message.group_v2.as_ref(),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn a_message_without_a_group_context_gets_the_group() {
+            let mut body = ContentBody::DataMessage(DataMessage::default());
+            stamp_group_context(&mut body, &GROUP, 5);
+            let context = context(&body).expect("stamped");
+            assert_eq!(context.master_key.as_deref(), Some(GROUP.as_slice()));
+            assert_eq!(context.revision, Some(5));
+            assert_eq!(context.group_change, None);
+        }
+
+        #[test]
+        fn an_edit_gets_the_group_on_its_data_message() {
+            let mut body = ContentBody::EditMessage(EditMessage {
+                target_sent_timestamp: Some(1),
+                data_message: Some(DataMessage::default()),
+            });
+            stamp_group_context(&mut body, &GROUP, 5);
+            assert_eq!(context(&body).and_then(|c| c.revision), Some(5));
+        }
+
+        #[test]
+        fn a_group_change_keeps_its_signed_change() {
+            let change = GroupContextV2 {
+                master_key: Some(GROUP.to_vec()),
+                revision: Some(6),
+                group_change: Some(vec![1, 2, 3]),
+            };
+            let mut body = ContentBody::DataMessage(DataMessage {
+                group_v2: Some(change.clone()),
+                ..Default::default()
+            });
+            stamp_group_context(&mut body, &GROUP, 5);
+            assert_eq!(context(&body), Some(&change));
+        }
     }
 
     mod blocked {
