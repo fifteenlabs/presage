@@ -2302,17 +2302,9 @@ impl<S: Store> Manager<S, Registered> {
 
         let sender_certificate = self.sender_certificate().await?;
         let self_id = ServiceId::from(self_aci);
-        // Invitees are addressed too: the group change that invited them is the
-        // only way they learn of the invitation, and they read the master key from
-        // it. They rarely have a profile key on file, so they get an identified send.
+        // Invitees rarely have a profile key on file, so they get an identified send.
         let mut recipients = Vec::new();
-        for service_id in group
-            .members
-            .iter()
-            .map(|m| ServiceId::from(m.aci))
-            .chain(group.pending_members.iter().map(|p| p.service_id()))
-            .filter(|id| *id != self_id)
-        {
+        for service_id in group_recipients(&group, self_id, carries_group_change(&content_body)) {
             let unidentified_access =
                 self.store
                     .profile_key(&service_id)
@@ -4079,26 +4071,78 @@ enum GroupRef<'a> {
     Id(&'a [u8]),
 }
 
-/// Give a group message the group's context when its caller left it out.
+/// Put the group's context on a group message.
 ///
 /// Signal-Android routes a data message without one to the sender's 1:1
-/// chat. A message that already carries a context keeps it: a group update
-/// holds the signed `group_change` the recipients apply, and stamping over
-/// it would drop the change. An edit carries its data message inside.
+/// chat, and a story without one becomes a personal story. A context that
+/// carries a signed `group_change` is kept: that change is what the
+/// recipients apply, and replacing the context would drop it. Any other
+/// context is set to the group's own, so a missing key, another group's key
+/// or a stale revision can't misroute the message. An edit carries its data
+/// message inside; a typing message names the group by its id.
 fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes, revision: u32) {
-    let (ContentBody::DataMessage(message)
-    | ContentBody::EditMessage(EditMessage {
-        data_message: Some(message),
-        ..
-    })) = body
-    else {
-        return;
-    };
-    message.group_v2.get_or_insert_with(|| GroupContextV2 {
+    let context = || GroupContextV2 {
         master_key: Some(master_key.to_vec()),
         revision: Some(revision),
         group_change: None,
-    });
+    };
+    match body {
+        ContentBody::DataMessage(message)
+        | ContentBody::EditMessage(EditMessage {
+            data_message: Some(message),
+            ..
+        }) => {
+            if message
+                .group_v2
+                .as_ref()
+                .is_none_or(|existing| existing.group_change.is_none())
+            {
+                message.group_v2 = Some(context());
+            }
+        }
+        ContentBody::StoryMessage(story) => story.group = Some(context()),
+        ContentBody::TypingMessage(typing) => {
+            let params =
+                GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key));
+            typing.group_id = Some(params.get_group_identifier().to_vec());
+        }
+        _ => {}
+    }
+}
+
+/// Whether a group message carries a signed group change, the only group
+/// message pending invitees receive.
+fn carries_group_change(body: &ContentBody) -> bool {
+    matches!(
+        body,
+        ContentBody::DataMessage(DataMessage {
+            group_v2: Some(GroupContextV2 {
+                group_change: Some(_),
+                ..
+            }),
+            ..
+        })
+    )
+}
+
+/// Who a group message goes to: every member but us, and the pending
+/// invitees too when the message is a group change, since the change that
+/// invited them is how they learn of the invitation and read the master key.
+/// Signal-Android and Desktop send ordinary group messages to full members
+/// only.
+fn group_recipients(group: &Group, self_id: ServiceId, invitees: bool) -> Vec<ServiceId> {
+    let invitees = invitees
+        .then_some(&group.pending_members)
+        .into_iter()
+        .flatten()
+        .map(|pending| pending.service_id());
+    group
+        .members
+        .iter()
+        .map(|member| ServiceId::from(member.aci))
+        .chain(invitees)
+        .filter(|id| *id != self_id)
+        .collect()
 }
 
 fn named_group(body: &ContentBody) -> Option<GroupRef<'_>> {
@@ -5143,6 +5187,98 @@ mod tests {
             });
             stamp_group_context(&mut body, &GROUP, 5);
             assert_eq!(context(&body).and_then(|c| c.revision), Some(5));
+        }
+
+        #[test]
+        fn a_context_without_a_change_is_replaced_by_the_groups() {
+            let mut body = ContentBody::DataMessage(DataMessage {
+                group_v2: Some(GroupContextV2 {
+                    master_key: None,
+                    revision: Some(0),
+                    group_change: None,
+                }),
+                ..Default::default()
+            });
+            stamp_group_context(&mut body, &GROUP, 5);
+            assert_eq!(
+                context(&body),
+                Some(&GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(5),
+                    group_change: None,
+                })
+            );
+        }
+
+        #[test]
+        fn a_story_and_a_typing_message_name_the_group() {
+            use libsignal_service::proto::{StoryMessage, TypingMessage};
+
+            let mut story = ContentBody::StoryMessage(StoryMessage::default());
+            stamp_group_context(&mut story, &GROUP, 5);
+            let ContentBody::StoryMessage(story) = story else {
+                unreachable!()
+            };
+            assert_eq!(
+                story.group.and_then(|group| group.master_key),
+                Some(GROUP.to_vec())
+            );
+
+            let mut typing = ContentBody::TypingMessage(TypingMessage::default());
+            stamp_group_context(&mut typing, &GROUP, 5);
+            let ContentBody::TypingMessage(typing) = typing else {
+                unreachable!()
+            };
+            let id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(GROUP))
+                .get_group_identifier();
+            assert_eq!(typing.group_id, Some(id.to_vec()));
+        }
+
+        #[test]
+        fn invitees_receive_only_group_changes() {
+            use crate::model::groups::PendingMember;
+            use libsignal_service::groups_v2::Role;
+
+            let own = Aci::from(Uuid::from_u128(1));
+            let member_aci = Aci::from(Uuid::from_u128(2));
+            let invitee = Uuid::from_u128(3);
+            let mut group = group_with(vec![
+                member(own, Role::Default),
+                member(member_aci, Role::Default),
+            ]);
+            group.pending_members = vec![PendingMember {
+                uuid: invitee,
+                service_id_type: Default::default(),
+                role: Role::Default,
+                added_by_aci: own,
+                timestamp: 0,
+            }];
+            let own = ServiceId::from(own);
+
+            assert_eq!(
+                group_recipients(&group, own, false),
+                vec![ServiceId::from(member_aci)]
+            );
+            assert_eq!(
+                group_recipients(&group, own, true),
+                vec![
+                    ServiceId::from(member_aci),
+                    ServiceId::from(Aci::from(invitee))
+                ]
+            );
+
+            let change = ContentBody::DataMessage(DataMessage {
+                group_v2: Some(GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(6),
+                    group_change: Some(vec![1]),
+                }),
+                ..Default::default()
+            });
+            assert!(carries_group_change(&change));
+            assert!(!carries_group_change(&ContentBody::DataMessage(
+                DataMessage::default()
+            )));
         }
 
         #[test]
