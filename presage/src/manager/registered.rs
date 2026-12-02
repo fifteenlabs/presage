@@ -77,7 +77,7 @@ use crate::backup::{
     convert::{self, RecipientInfo},
     BackupImportProgress, ChatItem, FrameItem, TransferArchive,
 };
-use crate::model::account::AccountChatState;
+use crate::model::account::{AccountChatState, LinkedPrivacy};
 use crate::model::calls::{extract_call_event, CallPeer};
 use crate::model::contacts::Contact;
 use crate::model::profile::{AvatarEdit, ProfileEdit};
@@ -3421,7 +3421,7 @@ impl<S: Store> Manager<S, Registered> {
         let Some(settings) = &account.account_settings else {
             return;
         };
-        let privacy = crate::model::account::LinkedPrivacy::from_backup(settings);
+        let privacy = LinkedPrivacy::from_backup(settings);
         if let Err(e) = self.store.store_linked_privacy(&privacy).await {
             warn!(%e, "backup import: failed to save the account's receipt settings");
         }

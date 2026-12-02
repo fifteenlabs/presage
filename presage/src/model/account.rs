@@ -191,6 +191,8 @@ impl AccountSettings {
 pub struct LinkedPrivacy {
     pub read_receipts: Option<bool>,
     pub typing_indicators: Option<bool>,
+    /// Resolved as [`AccountSettings::from_record`] resolves it: the story
+    /// setting when the source has one, read receipts otherwise.
     pub story_view_receipts: Option<bool>,
 }
 
@@ -199,13 +201,13 @@ impl LinkedPrivacy {
     pub fn from_provisioning(read_receipts: Option<bool>) -> Self {
         Self {
             read_receipts,
-            ..Self::default()
+            typing_indicators: None,
+            story_view_receipts: read_receipts,
         }
     }
 
     /// The transfer archive's `AccountData.accountSettings`, written by the
-    /// primary as the link was made. Story view receipts resolve as
-    /// [`AccountSettings::from_record`] resolves them.
+    /// primary as the link was made.
     pub fn from_backup(settings: &BackupAccountSettings) -> Self {
         Self {
             read_receipts: Some(settings.read_receipts),
@@ -350,13 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn a_link_knows_only_the_read_receipts_flag_the_primary_sent() {
+    fn a_link_knows_only_the_read_receipts_flag_and_story_receipts_follow_it() {
         assert_eq!(
             LinkedPrivacy::from_provisioning(Some(false)),
             LinkedPrivacy {
                 read_receipts: Some(false),
                 typing_indicators: None,
-                story_view_receipts: None,
+                story_view_receipts: Some(false),
             }
         );
         assert_eq!(
