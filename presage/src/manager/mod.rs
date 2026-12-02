@@ -14,6 +14,7 @@ pub use self::confirmation::Confirmation;
 pub use self::linking::Linking;
 pub use self::registered::{
     AttachmentDownloadProgress, Registered, RegistrationData, RegistrationType,
+    LONG_TEXT_CONTENT_TYPE,
 };
 pub use self::registration::{Registration, RegistrationOptions};
 
