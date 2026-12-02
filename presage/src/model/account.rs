@@ -7,8 +7,9 @@
 //! [`AccountSettings`] is the privacy a linked device can honour and change,
 //! and [`LinkedPrivacy`] is what a new link knows of it before that record
 //! is read.
-//! Publishing edits those fields in the stored record bytes (see
-//! [`crate::storage_record`]); the record is never rebuilt from either.
+//! Publishing edits the first two types' fields in the stored record bytes
+//! (see [`crate::storage_record`]); the record is never rebuilt from them,
+//! and [`LinkedPrivacy`] is never published.
 
 use libsignal_service::prelude::ProtobufMessage;
 use libsignal_service::proto::account_record::{

@@ -3102,7 +3102,9 @@ impl<S: Store> Manager<S, Registered> {
     /// only; its earlier versions come back here, once the archive has been
     /// consumed, for the caller to keep. The backup's sticker packs are only
     /// noted; follow with [`Self::download_pending_sticker_packs`] to install
-    /// them.
+    /// them. The archive's receipt and typing settings replace what
+    /// [`Store::fetch_linked_privacy`](crate::store::StateStore::fetch_linked_privacy)
+    /// held from the link, so read that after the import.
     pub async fn download_and_import_backup<F: Fn(BackupImportProgress)>(
         &mut self,
         ephemeral_key: Option<MessageBackupKey>,

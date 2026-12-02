@@ -12,7 +12,7 @@ use rand::{
     distr::{Alphanumeric, SampleString},
     rng, RngCore,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::manager::registered::RegistrationData;
@@ -145,9 +145,14 @@ impl<S: Store> Manager<S, Linking> {
                 if let Some(ref backup_key) = ephemeral_backup_key {
                     store.store_backup_key(Some(backup_key)).await?;
                 }
-                store
+                // The server already counts this device as linked, so a value
+                // that only gates receipts must not fail the link.
+                if let Err(e) = store
                     .store_linked_privacy(&LinkedPrivacy::from_provisioning(read_receipts))
-                    .await?;
+                    .await
+                {
+                    warn!(%e, "failed to save the read-receipts flag the link carried");
+                }
 
                 store
                     .set_aci_identity_key_pair(IdentityKeyPair::new(
