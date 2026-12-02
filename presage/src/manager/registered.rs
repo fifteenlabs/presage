@@ -2912,10 +2912,11 @@ impl<S: Store> Manager<S, Registered> {
     ///
     /// Unlinking this device ends with the server no longer knowing it, and
     /// the server disconnects a removed device before it answers the request,
-    /// so that request usually ends with the socket closing instead of a
-    /// response. A fresh connection then settles it: the handshake is refused
-    /// for a device that is gone, and a device that is still there sends the
-    /// request again on the new socket.
+    /// so that request can end with the connection dropping instead of a
+    /// response: the socket closing, or the gRPC call failing as unavailable
+    /// or cancelled. A fresh connection then settles it: the handshake is
+    /// refused for a device that is gone, and a device that is still there
+    /// sends the request again.
     pub async fn unlink_secondary(
         &self,
         device_id: impl TryInto<DeviceId>,
@@ -2936,12 +2937,15 @@ impl<S: Store> Manager<S, Registered> {
             match websocket.unlink_device(device_id).await {
                 Ok(()) => return Ok(()),
                 Err(ServiceError::Unauthorized) if unlinking_self => return Ok(()),
-                Err(ServiceError::WsClosing { .. })
-                    if unlinking_self && attempt < SELF_UNLINK_ATTEMPTS =>
+                Err(error)
+                    if unlinking_self
+                        && attempt < SELF_UNLINK_ATTEMPTS
+                        && connection_dropped(&error) =>
                 {
                     debug!(
                         attempt,
-                        "socket closed before the unlink was answered, checking on a fresh one"
+                        %error,
+                        "connection dropped before the unlink was answered, checking on a fresh one"
                     );
                 }
                 Err(e) => return Err(e.into()),
@@ -4500,6 +4504,20 @@ async fn upsert_contact_from_profile<S: Store>(
     Ok(())
 }
 
+/// Whether a request failed because its connection went away rather than
+/// because the server refused it.
+fn connection_dropped(error: &ServiceError) -> bool {
+    use libsignal_service::tonic::Code;
+    match error {
+        ServiceError::WsClosing { .. } => true,
+        ServiceError::Grpc(status) => matches!(
+            status.code(),
+            Code::Unavailable | Code::Cancelled | Code::Unknown | Code::Internal
+        ),
+        _ => false,
+    }
+}
+
 /// What this device can do, as the server records it for each device.
 fn device_capabilities() -> DeviceCapabilities {
     DeviceCapabilities {
@@ -5294,6 +5312,28 @@ mod tests {
             });
             stamp_group_context(&mut body, &GROUP, 5);
             assert_eq!(context(&body), Some(&change));
+        }
+    }
+
+    mod self_unlink {
+        use super::*;
+        use libsignal_service::tonic::Status;
+
+        #[test]
+        fn a_dropped_connection_is_checked_again_and_a_refusal_is_not() {
+            assert!(connection_dropped(&ServiceError::WsClosing {
+                reason: "closed"
+            }));
+            assert!(connection_dropped(&ServiceError::from(
+                Status::unavailable("connection reset")
+            )));
+            assert!(connection_dropped(&ServiceError::from(Status::cancelled(
+                "stream closed"
+            ))));
+            assert!(!connection_dropped(&ServiceError::from(
+                Status::invalid_argument("bad device id")
+            )));
+            assert!(!connection_dropped(&ServiceError::Unauthorized));
         }
     }
 

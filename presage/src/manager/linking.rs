@@ -127,6 +127,7 @@ impl<S: Store> Manager<S, Linking> {
                 profile_key,
                 account_entropy_pool,
                 ephemeral_backup_key,
+                read_receipts: _,
             }) => {
                 let registration_data = RegistrationData {
                     signal_servers,
