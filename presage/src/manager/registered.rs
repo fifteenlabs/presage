@@ -3273,10 +3273,11 @@ impl<S: Store> Manager<S, Registered> {
             .map_err(|e| Error::BackupImportFailed(e.to_string()))?
         {
             match frame.item {
-                // Of AccountData only our own profile is kept: presage has no
-                // settings storage layer yet.
+                // Of AccountData only our own profile and the receipt and
+                // typing settings are kept; the storage sync reads the rest.
                 Some(FrameItem::Account(account)) => {
                     own_avatar_url = self.import_own_profile(&account, aci).await;
+                    self.import_linked_privacy(&account).await;
                 }
                 Some(FrameItem::Recipient(r)) => {
                     if let Some((id, info)) = convert::recipient_info(&r, aci) {
@@ -3410,6 +3411,19 @@ impl<S: Store> Manager<S, Registered> {
                 warn!(%e, "backup import: failed to save our own profile");
                 None
             }
+        }
+    }
+
+    /// Keeps the archive's receipt and typing settings, which the primary
+    /// wrote as it linked us, until the first storage sync reads the account
+    /// record. Not worth failing the import over.
+    async fn import_linked_privacy(&self, account: &libsignal_service::proto::backup::AccountData) {
+        let Some(settings) = &account.account_settings else {
+            return;
+        };
+        let privacy = crate::model::account::LinkedPrivacy::from_backup(settings);
+        if let Err(e) = self.store.store_linked_privacy(&privacy).await {
+            warn!(%e, "backup import: failed to save the account's receipt settings");
         }
     }
 

@@ -20,7 +20,7 @@
 use libsignal_service::proto::sync_message;
 use tracing::info;
 
-use crate::model::account::{AccountSetting, AccountSettings};
+use crate::model::account::{AccountSetting, AccountSettings, LinkedPrivacy};
 use crate::storage_record::{
     set_account_phone_number_sharing, set_account_read_receipts, set_account_typing_indicators,
     set_account_unlisted_phone_number,
@@ -38,6 +38,13 @@ impl<S: Store> Manager<S, Registered> {
             return Ok(None);
         };
         Ok(Some(AccountSettings::from_record(&identity.record)?))
+    }
+
+    /// What the linking message and the transfer archive said of the
+    /// receipt and typing settings, for the time before [`Self::account_settings`]
+    /// has the record.
+    pub async fn linked_privacy(&self) -> Result<Option<LinkedPrivacy>, Error<S::Error>> {
+        Ok(self.store.fetch_linked_privacy().await?)
     }
 
     /// Change one setting on every device and on the server.
