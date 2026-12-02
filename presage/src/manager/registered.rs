@@ -77,7 +77,7 @@ use crate::backup::{
     convert::{self, RecipientInfo},
     BackupImportProgress, ChatItem, FrameItem, TransferArchive,
 };
-use crate::model::account::AccountChatState;
+use crate::model::account::{AccountChatState, LinkedPrivacy};
 use crate::model::calls::{extract_call_event, CallPeer};
 use crate::model::contacts::Contact;
 use crate::model::profile::{AvatarEdit, ProfileEdit};
@@ -3102,7 +3102,9 @@ impl<S: Store> Manager<S, Registered> {
     /// only; its earlier versions come back here, once the archive has been
     /// consumed, for the caller to keep. The backup's sticker packs are only
     /// noted; follow with [`Self::download_pending_sticker_packs`] to install
-    /// them.
+    /// them. The archive's receipt and typing settings replace what
+    /// [`Store::fetch_linked_privacy`](crate::store::StateStore::fetch_linked_privacy)
+    /// held from the link, so read that after the import.
     pub async fn download_and_import_backup<F: Fn(BackupImportProgress)>(
         &mut self,
         ephemeral_key: Option<MessageBackupKey>,
@@ -3273,10 +3275,11 @@ impl<S: Store> Manager<S, Registered> {
             .map_err(|e| Error::BackupImportFailed(e.to_string()))?
         {
             match frame.item {
-                // Of AccountData only our own profile is kept: presage has no
-                // settings storage layer yet.
+                // Of AccountData only our own profile and the receipt and
+                // typing settings are kept; the storage sync reads the rest.
                 Some(FrameItem::Account(account)) => {
                     own_avatar_url = self.import_own_profile(&account, aci).await;
+                    self.import_linked_privacy(&account).await;
                 }
                 Some(FrameItem::Recipient(r)) => {
                     if let Some((id, info)) = convert::recipient_info(&r, aci) {
@@ -3410,6 +3413,19 @@ impl<S: Store> Manager<S, Registered> {
                 warn!(%e, "backup import: failed to save our own profile");
                 None
             }
+        }
+    }
+
+    /// Keeps the archive's receipt and typing settings, which the primary
+    /// wrote as it linked us, until the first storage sync reads the account
+    /// record. Not worth failing the import over.
+    async fn import_linked_privacy(&self, account: &libsignal_service::proto::backup::AccountData) {
+        let Some(settings) = &account.account_settings else {
+            return;
+        };
+        let privacy = LinkedPrivacy::from_backup(settings);
+        if let Err(e) = self.store.store_linked_privacy(&privacy).await {
+            warn!(%e, "backup import: failed to save the account's receipt settings");
         }
     }
 

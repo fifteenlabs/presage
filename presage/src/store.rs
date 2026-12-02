@@ -287,6 +287,30 @@ pub trait StateStore {
     ) -> impl Future<Output = Result<(), Self::StateStoreError>> {
         async { Ok(()) }
     }
+
+    /// What the linking message and the transfer archive said of the
+    /// account's receipt and typing settings. Only for the time before the
+    /// first storage sync reads the account record: once a record exists it
+    /// is the truth, and this value may be long out of date.
+    ///
+    /// The default keeps nothing, so a store that doesn't override the pair
+    /// always returns `None`.
+    fn fetch_linked_privacy(
+        &self,
+    ) -> impl Future<Output = Result<Option<crate::model::account::LinkedPrivacy>, Self::StateStoreError>>
+    {
+        async { Ok(None) }
+    }
+
+    /// Replaces what [`Self::fetch_linked_privacy`] returns. Each link writes
+    /// it, so this value never carries over from an earlier link; the
+    /// account record a store kept from one does.
+    fn store_linked_privacy(
+        &self,
+        _privacy: &crate::model::account::LinkedPrivacy,
+    ) -> impl Future<Output = Result<(), Self::StateStoreError>> {
+        async { Ok(()) }
+    }
 }
 
 /// Per-recipient send progress carried by a backup `SendStatus` for an outgoing
