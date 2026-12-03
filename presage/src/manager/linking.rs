@@ -12,10 +12,11 @@ use rand::{
     distr::{Alphanumeric, SampleString},
     rng, RngCore,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::manager::registered::RegistrationData;
+use crate::model::account::LinkedPrivacy;
 use crate::store::Store;
 use crate::{Error, Manager};
 
@@ -127,7 +128,7 @@ impl<S: Store> Manager<S, Linking> {
                 profile_key,
                 account_entropy_pool,
                 ephemeral_backup_key,
-                read_receipts: _,
+                read_receipts,
             }) => {
                 let registration_data = RegistrationData {
                     signal_servers,
@@ -143,6 +144,14 @@ impl<S: Store> Manager<S, Linking> {
 
                 if let Some(ref backup_key) = ephemeral_backup_key {
                     store.store_backup_key(Some(backup_key)).await?;
+                }
+                // The server already counts this device as linked, so a value
+                // that only gates receipts must not fail the link.
+                if let Err(e) = store
+                    .store_linked_privacy(&LinkedPrivacy::from_provisioning(read_receipts))
+                    .await
+                {
+                    warn!(%e, "failed to save the read-receipts flag the link carried");
                 }
 
                 store

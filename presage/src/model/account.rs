@@ -4,15 +4,20 @@
 //! settings and more. Two parts are read here. [`AccountChatState`] decides
 //! how the chat list looks: which chats are pinned, whether Note to Self is
 //! archived, and whether a muted chat stays archived when a message arrives.
-//! [`AccountSettings`] is the privacy a linked device can honour and change.
-//! Publishing edits those fields in the stored record bytes (see
-//! [`crate::storage_record`]); the record is never rebuilt from either.
+//! [`AccountSettings`] is the privacy a linked device can honour and change,
+//! and [`LinkedPrivacy`] is what a new link knows of it before that record
+//! is read.
+//! Publishing edits the first two types' fields in the stored record bytes
+//! (see [`crate::storage_record`]); the record is never rebuilt from them,
+//! and [`LinkedPrivacy`] is never published.
 
 use libsignal_service::prelude::ProtobufMessage;
 use libsignal_service::proto::account_record::{
     pinned_conversation, PinnedConversation as PinnedConversationProto,
 };
+use libsignal_service::proto::backup::account_data::AccountSettings as BackupAccountSettings;
 use libsignal_service::protocol::ServiceId;
+use serde::{Deserialize, Serialize};
 
 use crate::storage_record::{
     account_keep_muted_chats_archived, account_note_to_self_archived, account_phone_number_sharing,
@@ -179,6 +184,44 @@ impl AccountSettings {
     }
 }
 
+/// The account's receipt and typing settings as a new link learns them,
+/// before its first storage sync reads the `AccountRecord`. `None` is
+/// unknown: a caller deciding whether to send a receipt treats it as off,
+/// as Signal-Desktop treats a missing link-time read-receipts flag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedPrivacy {
+    pub read_receipts: Option<bool>,
+    pub typing_indicators: Option<bool>,
+    /// Resolved as [`AccountSettings::from_record`] resolves it: the story
+    /// setting when the source has one, read receipts otherwise.
+    pub story_view_receipts: Option<bool>,
+}
+
+impl LinkedPrivacy {
+    /// The linking message's `readReceipts`. Only iOS primaries send it.
+    pub fn from_provisioning(read_receipts: Option<bool>) -> Self {
+        Self {
+            read_receipts,
+            typing_indicators: None,
+            story_view_receipts: read_receipts,
+        }
+    }
+
+    /// The transfer archive's `AccountData.accountSettings`, written by the
+    /// primary as the link was made.
+    pub fn from_backup(settings: &BackupAccountSettings) -> Self {
+        Self {
+            read_receipts: Some(settings.read_receipts),
+            typing_indicators: Some(settings.typing_indicators),
+            story_view_receipts: Some(
+                settings
+                    .story_view_receipts_enabled
+                    .unwrap_or(settings.read_receipts),
+            ),
+        }
+    }
+}
+
 /// One change to [`AccountSettings`], for
 /// [`Manager::update_account_setting`](crate::Manager::update_account_setting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +350,45 @@ mod tests {
         };
         assert!(stories(false));
         assert!(!stories(true));
+    }
+
+    #[test]
+    fn a_link_knows_only_the_read_receipts_flag_and_story_receipts_follow_it() {
+        assert_eq!(
+            LinkedPrivacy::from_provisioning(Some(false)),
+            LinkedPrivacy {
+                read_receipts: Some(false),
+                typing_indicators: None,
+                story_view_receipts: Some(false),
+            }
+        );
+        assert_eq!(
+            LinkedPrivacy::from_provisioning(None),
+            LinkedPrivacy::default()
+        );
+    }
+
+    #[test]
+    fn the_transfer_archive_knows_all_three() {
+        let archived = LinkedPrivacy::from_backup(&BackupAccountSettings {
+            read_receipts: true,
+            typing_indicators: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            archived,
+            LinkedPrivacy {
+                read_receipts: Some(true),
+                typing_indicators: Some(false),
+                story_view_receipts: Some(true),
+            }
+        );
+        let story_receipts_off = LinkedPrivacy::from_backup(&BackupAccountSettings {
+            read_receipts: true,
+            story_view_receipts_enabled: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(story_receipts_off.story_view_receipts, Some(false));
     }
 
     #[test]
