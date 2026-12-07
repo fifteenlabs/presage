@@ -1379,56 +1379,56 @@ impl<S: Store> Manager<S, Registered> {
                                         use libsignal_service::content::sync_message::request::Type as RequestType;
 
                                         match request.r#type() {
+                                            // Only the primary answers sync requests, as
+                                            // Signal-Android and Signal-Desktop do. The
+                                            // requester replaces its contacts, blocked list or
+                                            // keys with the answer, and a linked device holds
+                                            // only what the storage service and the primary
+                                            // gave it: its blocked list, for one, has no groups.
+                                            t if state.registration_type
+                                                != RegistrationType::Primary =>
+                                            {
+                                                debug!(type = ?t, "ignoring sync request: only the primary device answers it");
+                                            }
                                             RequestType::Contacts => {
-                                                // Only the primary answers; Signal-Desktop, also
-                                                // a linked device, drops these requests. The
-                                                // requester replaces its contact list with the
-                                                // answer, and a linked device's store holds only
-                                                // what the storage service gave it.
-                                                if state.registration_type
-                                                    != RegistrationType::Primary
-                                                {
-                                                    trace!("ignoring contacts request: only the primary device answers it");
-                                                } else {
-                                                    let contacts = state
-                                                        .store
-                                                        .contacts()
-                                                        .await
-                                                        .map(|i| {
-                                                            i.collect::<Result<Vec<_>, _>>()
-                                                                .unwrap_or_default()
-                                                        })
-                                                        .unwrap_or_default();
+                                                let contacts = state
+                                                    .store
+                                                    .contacts()
+                                                    .await
+                                                    .map(|i| {
+                                                        i.collect::<Result<Vec<_>, _>>()
+                                                            .unwrap_or_default()
+                                                    })
+                                                    .unwrap_or_default();
 
-                                                    let mut message_sender =
-                                                        state.message_sender.clone();
-                                                    let aci = state.service_ids.aci();
-                                                    tokio::task::spawn_local(async move {
-                                                        let result = message_sender
-                                                        .send_contact_details(
-                                                            &ServiceId::Aci(aci),
-                                                            None,
-                                                            contacts.into_iter().map(|c| libsignal_service::sender::ContactDetails {
-                                                                number: c.phone_number.map(|p| p.to_string()),
-                                                                aci: Some(c.uuid.to_string()),
-                                                                aci_binary: Some(c.uuid.into_bytes().into()),
-                                                                name: Some(c.name),
-                                                                // send_contact_details doesn't write avatar data yet.
-                                                                avatar: None,
-                                                                expire_timer: Some(c.expire_timer),
-                                                                expire_timer_version: Some(c.expire_timer_version),
-                                                                inbox_position: None,
-                                                            }),
-                                                            false,
-                                                            true,
-                                                        )
-                                                        .await;
+                                                let mut message_sender =
+                                                    state.message_sender.clone();
+                                                let aci = state.service_ids.aci();
+                                                tokio::task::spawn_local(async move {
+                                                    let result = message_sender
+                                                    .send_contact_details(
+                                                        &ServiceId::Aci(aci),
+                                                        None,
+                                                        contacts.into_iter().map(|c| libsignal_service::sender::ContactDetails {
+                                                            number: c.phone_number.map(|p| p.to_string()),
+                                                            aci: Some(c.uuid.to_string()),
+                                                            aci_binary: Some(c.uuid.into_bytes().into()),
+                                                            name: Some(c.name),
+                                                            // send_contact_details doesn't write avatar data yet.
+                                                            avatar: None,
+                                                            expire_timer: Some(c.expire_timer),
+                                                            expire_timer_version: Some(c.expire_timer_version),
+                                                            inbox_position: None,
+                                                        }),
+                                                        false,
+                                                        true,
+                                                    )
+                                                    .await;
 
-                                                        if let Err(error) = result {
-                                                            warn!(%error, "Error sending contact details to other devices");
-                                                        }
-                                                    });
-                                                }
+                                                    if let Err(error) = result {
+                                                        warn!(%error, "Error sending contact details to other devices");
+                                                    }
+                                                });
                                             }
                                             RequestType::Keys => {
                                                 let mut message_sender =
