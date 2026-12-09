@@ -171,6 +171,12 @@ impl Group {
         self.members.iter().any(|m| m.aci == aci)
     }
 
+    pub fn is_admin(&self, aci: Aci) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.aci == aci && m.role == Role::Administrator)
+    }
+
     pub fn is_pending(&self, service_id: ServiceId) -> bool {
         self.pending_members
             .iter()
