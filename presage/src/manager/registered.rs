@@ -1638,76 +1638,21 @@ impl<S: Store> Manager<S, Registered> {
                                     // its own UI refresh (keeps storage-service orchestration in
                                     // the client layer, matching Signal Desktop).
 
-                                    // group update
-                                    let group = match &content.body {
-                                        ContentBody::DataMessage(DataMessage {
-                                            group_v2:
-                                                Some(GroupContextV2 {
-                                                    master_key: Some(master_key_bytes),
-                                                    revision: Some(revision),
-                                                    ..
-                                                }),
-                                            ..
-                                        })
-                                        | ContentBody::SynchronizeMessage(SyncMessage {
-                                            content:
-                                                Some(SyncContent::Sent(sync_message::Sent {
-                                                    message:
-                                                        Some(DataMessage {
-                                                            group_v2:
-                                                                Some(GroupContextV2 {
-                                                                    master_key:
-                                                                        Some(master_key_bytes),
-                                                                    revision: Some(revision),
-                                                                    ..
-                                                                }),
-                                                            ..
-                                                        }),
-                                                    ..
-                                                })),
-                                            ..
-                                        }) => {
-                                            // there's two things to implement: the group metadata (fetched from HTTP API)
-                                            // and the group changes, which are part of the protobuf messages
-                                            // this means we kinda need our own internal representation of groups inside of presage?
-                                            match upsert_group(
-                                                &state.store,
-                                                &mut state.groups_manager,
-                                                master_key_bytes,
-                                                revision,
-                                                state.service_ids.aci(),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Some(group)) => {
-                                                    trace!(?group, "upserted group");
-                                                    Some(group)
-                                                }
-                                                _ => None,
-                                            }
-                                        }
-                                        ContentBody::TypingMessage(typing) => {
-                                            match typing.group_id.as_deref() {
-                                                Some(id) => group_by_id(&state.store, id)
-                                                    .await
-                                                    .unwrap_or_else(|error| {
-                                                        warn!(%error, "could not read the group of a typing message");
-                                                        None
-                                                    }),
-                                                None => None,
-                                            }
-                                        }
-                                        _ => None,
-                                    };
-
                                     // After the message's own group update, so a member it
                                     // makes an admin counts as one, and before it is saved or
                                     // yielded, so the client never shows it or sends a
                                     // delivery receipt for it.
-                                    if group.as_ref().is_some_and(|group| {
+                                    let group = group_after_update(
+                                        &state.store,
+                                        &mut state.groups_manager,
+                                        &content.body,
+                                        state.service_ids.aci(),
+                                    )
+                                    .await;
+                                    if group.is_some_and(|group| {
                                         ignores_announcement_only(
                                             &content.body,
-                                            group,
+                                            &group,
                                             &content.metadata.sender,
                                         )
                                     }) {
@@ -4000,6 +3945,59 @@ async fn load_group<S: Store>(store: &S, master_key: GroupMasterKeyBytes) -> Opt
     }
 }
 
+/// The group a received message belongs to, as it stands after the
+/// message's own group update: a data message or a sent transcript that
+/// names its group's revision first brings the stored group up to it. A
+/// typing message names its group by id and carries no update. `None` for
+/// any other message, and for a group that can't be read or fetched.
+async fn group_after_update<S: Store>(
+    store: &S,
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    body: &ContentBody,
+    self_aci: Aci,
+) -> Option<Group> {
+    match body {
+        ContentBody::DataMessage(DataMessage {
+            group_v2:
+                Some(GroupContextV2 {
+                    master_key: Some(master_key_bytes),
+                    revision: Some(revision),
+                    ..
+                }),
+            ..
+        })
+        | ContentBody::SynchronizeMessage(SyncMessage {
+            content:
+                Some(SyncContent::Sent(sync_message::Sent {
+                    message:
+                        Some(DataMessage {
+                            group_v2:
+                                Some(GroupContextV2 {
+                                    master_key: Some(master_key_bytes),
+                                    revision: Some(revision),
+                                    ..
+                                }),
+                            ..
+                        }),
+                    ..
+                })),
+            ..
+        }) => upsert_group(store, groups_manager, master_key_bytes, revision, self_aci)
+            .await
+            .ok()
+            .flatten()
+            .inspect(|group| trace!(?group, "upserted group")),
+        ContentBody::TypingMessage(typing) => {
+            let id = typing.group_id.as_deref()?;
+            group_by_id(store, id).await.unwrap_or_else(|error| {
+                warn!(%error, "could not read the group of a typing message");
+                None
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Fetches the group from the server over `local` and stores it; when the fetch
 /// fails the stored copy, if any, is what the caller gets.
 async fn refresh_group<S: Store>(
@@ -4350,32 +4348,21 @@ fn ignores_blocked(body: &ContentBody, sender_blocked: bool, group_blocked: Opti
 /// Signal-Desktop does: the rest of the group dropped that message, so our
 /// other devices must not show it as sent.
 fn ignores_announcement_only(body: &ContentBody, group: &Group, sender: &ServiceId) -> bool {
-    if !group.announcements_only {
-        return false;
-    }
-    let sender_is_admin = match sender {
-        ServiceId::Aci(aci) => group
-            .members
-            .iter()
-            .any(|member| member.aci == *aci && member.role == Role::Administrator),
-        ServiceId::Pni(_) => false,
-    };
-    if sender_is_admin {
-        return false;
-    }
-    match body {
-        ContentBody::DataMessage(message)
-        | ContentBody::SynchronizeMessage(SyncMessage {
-            content:
-                Some(SyncContent::Sent(sync_message::Sent {
-                    message: Some(message),
-                    ..
-                })),
-            ..
-        }) => posts_content(message),
-        ContentBody::TypingMessage(_) => true,
-        _ => false,
-    }
+    group.announcements_only
+        && !sender.aci().is_some_and(|aci| group.is_admin(aci))
+        && match body {
+            ContentBody::DataMessage(message)
+            | ContentBody::SynchronizeMessage(SyncMessage {
+                content:
+                    Some(SyncContent::Sent(sync_message::Sent {
+                        message: Some(message),
+                        ..
+                    })),
+                ..
+            }) => posts_content(message),
+            ContentBody::TypingMessage(_) => true,
+            _ => false,
+        }
 }
 
 fn posts_content(message: &DataMessage) -> bool {
@@ -4385,19 +4372,6 @@ fn posts_content(message: &DataMessage) -> bool {
         || !message.preview.is_empty()
         || !message.body_ranges.is_empty()
         || message.sticker.is_some()
-}
-
-async fn group_by_id<S: Store>(
-    store: &S,
-    id: &[u8],
-) -> Result<Option<Group>, S::ContentsStoreError> {
-    let Ok(id) = <&[u8; 32]>::try_from(id) else {
-        return Ok(None);
-    };
-    match store.group_by_group_id(id).await? {
-        Some(master_key) => store.group(master_key).await,
-        None => Ok(None),
-    }
 }
 
 async fn is_blocked_sender<S: Store>(
@@ -4419,6 +4393,19 @@ async fn group_by_master_key<S: Store>(
         return Ok(None);
     };
     store.group(master_key).await
+}
+
+async fn group_by_id<S: Store>(
+    store: &S,
+    id: &[u8],
+) -> Result<Option<Group>, S::ContentsStoreError> {
+    let Ok(id) = <&[u8; 32]>::try_from(id) else {
+        return Ok(None);
+    };
+    match store.group_by_group_id(id).await? {
+        Some(master_key) => store.group(master_key).await,
+        None => Ok(None),
+    }
 }
 
 async fn save_message<S: Store>(
@@ -4879,6 +4866,20 @@ mod tests {
             label: None,
             label_emoji: None,
         }
+    }
+
+    fn text() -> DataMessage {
+        DataMessage {
+            body: Some("hi".into()),
+            ..Default::default()
+        }
+    }
+
+    fn edit(message: DataMessage) -> ContentBody {
+        ContentBody::EditMessage(EditMessage {
+            target_sent_timestamp: Some(1),
+            data_message: Some(message),
+        })
     }
 
     fn labelled(aci: Aci, role: Role) -> crate::model::groups::Member {
@@ -5533,13 +5534,6 @@ mod tests {
 
         const GROUP: [u8; 32] = [7; 32];
 
-        fn text() -> DataMessage {
-            DataMessage {
-                body: Some("hi".into()),
-                ..Default::default()
-            }
-        }
-
         fn in_group(signed_change: bool) -> ContentBody {
             ContentBody::DataMessage(DataMessage {
                 group_v2: Some(GroupContextV2 {
@@ -5548,13 +5542,6 @@ mod tests {
                     group_change: signed_change.then(|| vec![1]),
                 }),
                 ..text()
-            })
-        }
-
-        fn edit(message: DataMessage) -> ContentBody {
-            ContentBody::EditMessage(EditMessage {
-                target_sent_timestamp: Some(1),
-                data_message: Some(message),
             })
         }
 
@@ -5666,7 +5653,7 @@ mod tests {
             Aci::from(Uuid::from_u128(1))
         }
 
-        fn member_aci() -> Aci {
+        fn non_admin() -> Aci {
             Aci::from(Uuid::from_u128(2))
         }
 
@@ -5675,17 +5662,14 @@ mod tests {
                 announcements_only: true,
                 ..group_with(vec![
                     member(admin(), Role::Administrator),
-                    member(member_aci(), Role::Default),
+                    member(non_admin(), Role::Default),
                 ])
             }
         }
 
         fn posts() -> Vec<DataMessage> {
             vec![
-                DataMessage {
-                    body: Some("hi".into()),
-                    ..Default::default()
-                },
+                text(),
                 DataMessage {
                     attachments: vec![AttachmentPointer::default()],
                     ..Default::default()
@@ -5709,34 +5693,8 @@ mod tests {
             ]
         }
 
-        fn sent_transcript(message: DataMessage) -> ContentBody {
-            ContentBody::SynchronizeMessage(SyncMessage {
-                content: Some(SyncContent::Sent(sync_message::Sent {
-                    message: Some(message),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })
-        }
-
-        fn ignored(body: &ContentBody, group: &Group, sender: Aci) -> bool {
-            ignores_announcement_only(body, group, &ServiceId::Aci(sender))
-        }
-
-        #[test]
-        fn what_a_non_admin_posts_is_dropped_and_an_admins_is_kept() {
-            let group = announcement_group();
-            for message in posts() {
-                let body = ContentBody::DataMessage(message);
-                assert!(ignored(&body, &group, member_aci()), "{body:?}");
-                assert!(!ignored(&body, &group, admin()), "{body:?}");
-            }
-        }
-
-        #[test]
-        fn a_non_admins_reaction_delete_vote_group_change_and_timer_go_through() {
-            let group = announcement_group();
-            for message in [
+        fn not_posts() -> Vec<DataMessage> {
+            vec![
                 DataMessage {
                     reaction: Some(Default::default()),
                     ..Default::default()
@@ -5760,42 +5718,56 @@ mod tests {
                     flags: Some(2),
                     ..Default::default()
                 },
-            ] {
-                let body = ContentBody::DataMessage(message);
-                assert!(!ignored(&body, &group, member_aci()), "{body:?}");
+            ]
+        }
+
+        /// The message as another member sends it, and as our own other
+        /// device reports sending it.
+        fn received_and_synced(message: DataMessage) -> [ContentBody; 2] {
+            [
+                ContentBody::DataMessage(message.clone()),
+                ContentBody::SynchronizeMessage(SyncMessage {
+                    content: Some(SyncContent::Sent(sync_message::Sent {
+                        message: Some(message),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+            ]
+        }
+
+        fn ignored(body: &ContentBody, group: &Group, sender: impl Into<ServiceId>) -> bool {
+            ignores_announcement_only(body, group, &sender.into())
+        }
+
+        #[test]
+        fn what_a_non_admin_posts_is_dropped_and_an_admins_is_kept() {
+            let group = announcement_group();
+            for body in posts().into_iter().flat_map(received_and_synced) {
+                assert!(ignored(&body, &group, non_admin()), "{body:?}");
+                assert!(!ignored(&body, &group, admin()), "{body:?}");
             }
         }
 
         #[test]
-        fn our_own_sent_transcript_is_held_to_the_rule() {
+        fn a_non_admins_reaction_delete_vote_group_change_and_timer_go_through() {
             let group = announcement_group();
-            for message in posts() {
-                let body = sent_transcript(message);
-                assert!(ignored(&body, &group, member_aci()), "{body:?}");
-                assert!(!ignored(&body, &group, admin()), "{body:?}");
+            for body in not_posts().into_iter().flat_map(received_and_synced) {
+                assert!(!ignored(&body, &group, non_admin()), "{body:?}");
             }
-            let reaction = sent_transcript(DataMessage {
-                reaction: Some(Default::default()),
-                ..Default::default()
-            });
-            assert!(!ignored(&reaction, &group, member_aci()));
         }
 
         #[test]
         fn a_non_admin_typing_is_dropped() {
             let typing = ContentBody::TypingMessage(TypingMessage::default());
             let group = announcement_group();
-            assert!(ignored(&typing, &group, member_aci()));
+            assert!(ignored(&typing, &group, non_admin()));
             assert!(!ignored(&typing, &group, admin()));
         }
 
         #[test]
         fn an_edit_is_not_checked() {
-            let edit = ContentBody::EditMessage(EditMessage {
-                target_sent_timestamp: Some(1),
-                data_message: posts().into_iter().next(),
-            });
-            assert!(!ignored(&edit, &announcement_group(), member_aci()));
+            assert!(!ignored(&edit(text()), &announcement_group(), non_admin()));
         }
 
         #[test]
@@ -5804,21 +5776,16 @@ mod tests {
                 announcements_only: false,
                 ..announcement_group()
             };
-            for message in posts() {
-                let body = ContentBody::DataMessage(message);
-                assert!(!ignored(&body, &group, member_aci()), "{body:?}");
+            for body in posts().into_iter().flat_map(received_and_synced) {
+                assert!(!ignored(&body, &group, non_admin()), "{body:?}");
             }
         }
 
         #[test]
         fn a_sender_named_by_pni_is_no_admin() {
-            let body = ContentBody::DataMessage(posts().remove(0));
-            let pni = ServiceId::Pni(Pni::from(Uuid::from_u128(1)));
-            assert!(ignores_announcement_only(
-                &body,
-                &announcement_group(),
-                &pni
-            ));
+            let pni = Pni::from(Uuid::from_u128(1));
+            let body = ContentBody::DataMessage(text());
+            assert!(ignored(&body, &announcement_group(), pni));
         }
     }
 }
