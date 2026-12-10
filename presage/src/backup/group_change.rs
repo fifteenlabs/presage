@@ -500,8 +500,9 @@ fn link_access(requires_admin_approval: bool) -> AccessRequired {
     }
 }
 
-/// A backup `GroupV2AccessLevel` has the wire `AccessRequired`'s numbering.
-fn access_level(level: i32) -> Option<AccessRequired> {
+/// A backup access level, in a group change or a group snapshot, has the wire
+/// `AccessRequired`'s numbering.
+pub(super) fn access_level(level: i32) -> Option<AccessRequired> {
     AccessRequired::try_from(level).ok()
 }
 

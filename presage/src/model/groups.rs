@@ -19,7 +19,7 @@ pub struct AccessControl {
 }
 
 /// According to https://github.com/signalapp/Signal-Desktop/blob/9c246150585a65b6c3be324e2c214cb4f62c6102/ts/groups.preload.ts#L503.
-fn default_access_required() -> AccessRequired {
+pub(crate) fn default_access_required() -> AccessRequired {
     AccessRequired::Member
 }
 
@@ -130,7 +130,9 @@ pub struct Member {
     #[serde(alias = "uuid", with = "serde_aci")]
     pub aci: Aci,
     pub role: Role,
-    pub profile_key: ProfileKey,
+    /// `None` until the group server says: a backup leaves members' profile keys
+    /// to their contact records, as Signal-Android's export does.
+    pub profile_key: Option<ProfileKey>,
     pub joined_at_revision: u32,
     pub label: Option<String>,
     pub label_emoji: Option<String>,
@@ -161,8 +163,9 @@ impl PendingMember {
 pub struct RequestingMember {
     #[serde(alias = "uuid", with = "serde_aci")]
     pub aci: Aci,
+    /// `None` until the group server says, as for [`Member::profile_key`].
     #[debug(ignore)]
-    pub profile_key: ProfileKey,
+    pub profile_key: Option<ProfileKey>,
     pub timestamp: u64,
 }
 
@@ -334,7 +337,7 @@ impl From<libsignal_service::groups_v2::Member> for Member {
         Member {
             aci: val.aci,
             role: val.role,
-            profile_key: val.profile_key,
+            profile_key: Some(val.profile_key),
             joined_at_revision: val.joined_at_version,
             label: val.label,
             label_emoji: val.label_emoji,
@@ -358,7 +361,7 @@ impl From<libsignal_service::groups_v2::RequestingMember> for RequestingMember {
     fn from(val: libsignal_service::groups_v2::RequestingMember) -> Self {
         RequestingMember {
             aci: val.aci,
-            profile_key: val.profile_key,
+            profile_key: Some(val.profile_key),
             timestamp: val.timestamp,
         }
     }
@@ -480,5 +483,37 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+    }
+
+    /// Members and requests saved while `profile_key` was a bare `ProfileKey`.
+    #[test]
+    fn a_stored_profile_key_reads_back() {
+        /// `row` as saved with a bare key, read back from bytes as the store
+        /// reads it: `serde_aci` borrows, so `from_value` would refuse it.
+        fn stored_with_bare_key<T>(row: T) -> T
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned,
+        {
+            let mut json = serde_json::to_value(row).unwrap();
+            json["profile_key"] = serde_json::to_value(ProfileKey::create([7; 32])).unwrap();
+            serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap()
+        }
+
+        let member = stored_with_bare_key(Member {
+            aci: Aci::from(Uuid::from_u128(1)),
+            role: Role::Default,
+            profile_key: None,
+            joined_at_revision: 0,
+            label: None,
+            label_emoji: None,
+        });
+        let request = stored_with_bare_key(RequestingMember {
+            aci: Aci::from(Uuid::from_u128(2)),
+            profile_key: None,
+            timestamp: 0,
+        });
+
+        assert_eq!(member.profile_key.map(|k| k.get_bytes()), Some([7; 32]));
+        assert_eq!(request.profile_key.map(|k| k.get_bytes()), Some([7; 32]));
     }
 }
