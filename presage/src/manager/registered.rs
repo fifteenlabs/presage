@@ -4864,7 +4864,7 @@ mod tests {
         crate::model::groups::Member {
             aci,
             role,
-            profile_key: ProfileKey::create([0u8; 32]),
+            profile_key: None,
             joined_at_revision: 0,
             label: None,
             label_emoji: None,

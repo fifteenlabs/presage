@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use libsignal_service::{
     content::{Content, ContentBody, Metadata},
-    groups_v2::GroupOperations,
-    prelude::Uuid,
+    groups_v2::{AccessRequired, GroupOperations, Role},
+    prelude::{Timer, Uuid},
     proto::{
         attachment_pointer::{AttachmentIdentifier, Flags as AttachPointerFlags},
         backup::{
@@ -25,6 +25,9 @@ use libsignal_service::{
 
 use super::group_change::{aci_bytes, group_operations, plan_group_update, GroupUpdate};
 use super::ChatItem;
+use crate::model::groups::{
+    default_access_required, AccessControl, Group, Member, PendingMember, RequestingMember,
+};
 use crate::store::{BackupSendStatus, Thread};
 
 /// Resolved identity of a backup recipient — either a contact's ACI or a group's master key.
@@ -1354,19 +1357,26 @@ pub fn recipient_to_contact(r: &backup::Recipient) -> Option<crate::model::conta
     })
 }
 
-/// Build a presage `Group` stub from a backup `Recipient` whose destination is a
-/// group, taking the title straight from the plaintext backup snapshot. Returns
-/// `None` for any other destination or a malformed master key.
+/// Build a presage `Group` from a backup `Recipient` whose destination is a
+/// group. Returns `None` for any other destination or a malformed master key.
 ///
-/// `needs_hydration` stays `true` so the existing group-hydration path still
-/// enriches members/avatar from the network later — this only sources the
-/// *title* from the backup so the sidebar can render it without a round-trip.
+/// The backup's snapshot is the group at `revision` as the exporting device
+/// knew it: members and their roles, invitees, requests to join, the rules,
+/// the description, the avatar, the timer and the invite link. Signal-Android
+/// restores a group from it the same way (`GroupArchiveImporter`), so a linked
+/// device knows who is in a group, and who may send to it, before it has
+/// fetched anything. The avatar is the same CDN path the group server hands
+/// out, so a group the server no longer shows this account keeps its photo.
+///
+/// `needs_hydration` stays `true` so the group server still has the last word,
+/// and supplies what the snapshot doesn't:
+/// - members' profile keys, which a backup leaves to their contact records;
+/// - who may set member labels, which this copy of the backup format lacks.
+///
+/// Banned members aren't kept: `Group` has nowhere to put them.
 pub fn recipient_to_group(
     r: &backup::Recipient,
-) -> Option<(
-    libsignal_service::zkgroup::GroupMasterKeyBytes,
-    crate::model::groups::Group,
-)> {
+) -> Option<(libsignal_service::zkgroup::GroupMasterKeyBytes, Group)> {
     use libsignal_service::proto::backup::group::group_attribute_blob::Content;
     use libsignal_service::proto::backup::recipient::Destination;
 
@@ -1375,30 +1385,48 @@ pub fn recipient_to_group(
     };
     let master_key: libsignal_service::zkgroup::GroupMasterKeyBytes =
         g.master_key.as_slice().try_into().ok()?;
+    let empty = backup::group::GroupSnapshot::default();
+    let snapshot = g.snapshot.as_ref().unwrap_or(&empty);
 
-    let title = g
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.title.as_ref())
-        .and_then(|blob| blob.content.as_ref())
-        .and_then(|content| match content {
-            Content::Title(t) => Some(t.clone()),
+    let group = Group {
+        title: attribute(&snapshot.title, |content| match content {
+            Content::Title(title) => non_empty(title),
             _ => None,
-        })
-        .filter(|t| !t.is_empty());
-
-    let group = crate::model::groups::Group {
-        title,
-        avatar: None,
-        disappearing_messages_timer: None,
-        access_control: None,
-        revision: 0,
-        members: Vec::new(),
-        pending_members: Vec::new(),
-        requesting_members: Vec::new(),
-        invite_link_password: Vec::new(),
-        description: None,
-        announcements_only: false,
+        }),
+        avatar: non_empty(&snapshot.avatar_url),
+        disappearing_messages_timer: attribute(&snapshot.disappearing_messages_timer, |content| {
+            match content {
+                Content::DisappearingMessagesDuration(duration) => Some(Timer {
+                    duration: *duration,
+                }),
+                _ => None,
+            }
+        }),
+        access_control: snapshot.access_control.as_ref().map(access_control),
+        revision: snapshot.version,
+        members: snapshot.members.iter().filter_map(member).collect(),
+        pending_members: snapshot
+            .members_pending_profile_key
+            .iter()
+            .filter_map(pending_member)
+            .collect(),
+        requesting_members: snapshot
+            .members_pending_admin_approval
+            .iter()
+            .filter_map(|request| {
+                Some(RequestingMember {
+                    aci: aci_bytes(&request.user_id)?,
+                    profile_key: None,
+                    timestamp: request.timestamp,
+                })
+            })
+            .collect(),
+        invite_link_password: snapshot.invite_link_password.clone(),
+        description: attribute(&snapshot.description, |content| match content {
+            Content::DescriptionText(description) => non_empty(description),
+            _ => None,
+        }),
+        announcements_only: snapshot.announcements_only,
         needs_hydration: true,
         blocked: g.blocked,
         whitelisted: g.whitelisted,
@@ -1410,6 +1438,71 @@ pub fn recipient_to_group(
         story_send_mode: i64::from(g.story_send_mode),
     };
     Some((master_key, group))
+}
+
+/// What a snapshot attribute holds, when it is set and holds what `pick` wants.
+fn attribute<T>(
+    blob: &Option<backup::group::GroupAttributeBlob>,
+    pick: impl FnOnce(&backup::group::group_attribute_blob::Content) -> Option<T>,
+) -> Option<T> {
+    blob.as_ref()?.content.as_ref().and_then(pick)
+}
+
+fn non_empty(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// `None` for a malformed id, so the member is skipped rather than invented.
+fn member(member: &backup::group::Member) -> Option<Member> {
+    Some(Member {
+        aci: aci_bytes(&member.user_id)?,
+        role: role(member.role()),
+        profile_key: None,
+        joined_at_revision: member.joined_at_version,
+        label: non_empty(&member.label_string),
+        label_emoji: non_empty(&member.label_emoji),
+    })
+}
+
+/// An invitee, who may be named by ACI or by PNI.
+fn pending_member(invite: &backup::group::MemberPendingProfileKey) -> Option<PendingMember> {
+    let invitee = invite.member.as_ref()?;
+    let service_id = ServiceId::parse_from_service_id_binary(&invitee.user_id)?;
+    Some(PendingMember {
+        uuid: service_id.raw_uuid(),
+        service_id_type: service_id.kind().into(),
+        role: role(invitee.role()),
+        added_by_aci: aci_bytes(&invite.added_by_user_id)?,
+        timestamp: invite.timestamp,
+    })
+}
+
+fn role(role: backup::group::member::Role) -> Role {
+    match role {
+        backup::group::member::Role::Unknown => Role::Unknown,
+        backup::group::member::Role::Default => Role::Default,
+        backup::group::member::Role::Administrator => Role::Administrator,
+    }
+}
+
+fn access_control(rules: &backup::group::AccessControl) -> AccessControl {
+    AccessControl {
+        attributes: access_required(rules.attributes()),
+        members: access_required(rules.members()),
+        add_from_invite_link: access_required(rules.add_from_invite_link()),
+        member_label: default_access_required(),
+    }
+}
+
+fn access_required(access: backup::group::access_control::AccessRequired) -> AccessRequired {
+    use backup::group::access_control::AccessRequired as Backup;
+    match access {
+        Backup::Unknown => AccessRequired::Unknown,
+        Backup::Any => AccessRequired::Any,
+        Backup::Member => AccessRequired::Member,
+        Backup::Administrator => AccessRequired::Administrator,
+        Backup::Unsatisfiable => AccessRequired::Unsatisfiable,
+    }
 }
 
 /// Our own profile as the backup's `AccountData` records it, in the shape a
@@ -1489,6 +1582,198 @@ mod tests {
         assert_eq!(master_key, [2u8; 32]);
         assert_eq!(group.title.as_deref(), Some("Team Lovelace"));
         assert!(group.needs_hydration);
+    }
+
+    mod group_snapshot {
+        use super::*;
+        use backup::group::{
+            access_control::AccessRequired as BackupAccess, group_attribute_blob::Content,
+            member::Role as BackupRole, GroupAttributeBlob,
+        };
+        use libsignal_service::protocol::Pni;
+
+        const ADMIN: [u8; 16] = [1; 16];
+        const MEMBER: [u8; 16] = [3; 16];
+        const INVITED_BY_ACI: [u8; 16] = [4; 16];
+        const INVITED_BY_PNI: [u8; 16] = [5; 16];
+        const REQUESTER: [u8; 16] = [6; 16];
+
+        fn blob(content: Content) -> Option<GroupAttributeBlob> {
+            Some(GroupAttributeBlob {
+                content: Some(content),
+            })
+        }
+
+        fn backup_member(user_id: Vec<u8>, role: BackupRole) -> backup::group::Member {
+            backup::group::Member {
+                user_id,
+                role: role as i32,
+                joined_at_version: 2,
+                ..Default::default()
+            }
+        }
+
+        fn invite(invitee: ServiceId) -> backup::group::MemberPendingProfileKey {
+            backup::group::MemberPendingProfileKey {
+                member: Some(backup_member(
+                    invitee.service_id_binary(),
+                    BackupRole::Default,
+                )),
+                added_by_user_id: ADMIN.to_vec(),
+                timestamp: 1_700_000_000_000,
+            }
+        }
+
+        fn restored(snapshot: Option<backup::group::GroupSnapshot>) -> Group {
+            let recipient = backup::Recipient {
+                id: 2,
+                destination: Some(Destination::Group(backup::Group {
+                    master_key: vec![2u8; 32],
+                    snapshot,
+                    blocked: true,
+                    hide_story: true,
+                    ..Default::default()
+                })),
+            };
+            recipient_to_group(&recipient).expect("group").1
+        }
+
+        fn announcement_group() -> backup::group::GroupSnapshot {
+            backup::group::GroupSnapshot {
+                title: blob(Content::Title("Lovelace news".into())),
+                description: blob(Content::DescriptionText("Admins post here".into())),
+                avatar_url: "groups/lovelace-news".into(),
+                disappearing_messages_timer: blob(Content::DisappearingMessagesDuration(3_600)),
+                access_control: Some(backup::group::AccessControl {
+                    attributes: BackupAccess::Administrator as i32,
+                    members: BackupAccess::Member as i32,
+                    add_from_invite_link: BackupAccess::Unsatisfiable as i32,
+                }),
+                version: 17,
+                members: vec![
+                    backup::group::Member {
+                        label_string: "Editor".into(),
+                        label_emoji: "📰".into(),
+                        ..backup_member(ADMIN.to_vec(), BackupRole::Administrator)
+                    },
+                    backup_member(MEMBER.to_vec(), BackupRole::Default),
+                ],
+                members_pending_profile_key: vec![
+                    invite(Aci::from_uuid_bytes(INVITED_BY_ACI).into()),
+                    invite(Pni::from_uuid_bytes(INVITED_BY_PNI).into()),
+                ],
+                members_pending_admin_approval: vec![backup::group::MemberPendingAdminApproval {
+                    user_id: REQUESTER.to_vec(),
+                    timestamp: 1_700_000_000_001,
+                }],
+                invite_link_password: vec![9; 16],
+                announcements_only: true,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_group_is_restored_as_the_snapshot_left_it() {
+            let group = restored(Some(announcement_group()));
+            let admin = Aci::from_uuid_bytes(ADMIN);
+            let member = Aci::from_uuid_bytes(MEMBER);
+
+            assert_eq!(group.title.as_deref(), Some("Lovelace news"));
+            assert_eq!(group.description.as_deref(), Some("Admins post here"));
+            assert_eq!(group.avatar.as_deref(), Some("groups/lovelace-news"));
+            assert_eq!(
+                group.disappearing_messages_timer,
+                Some(Timer { duration: 3_600 })
+            );
+            assert_eq!(group.revision, 17);
+            assert!(group.announcements_only);
+            assert!(group.is_admin(admin));
+            assert!(group.is_member(member) && !group.is_admin(member));
+            assert_eq!(group.members[0].label.as_deref(), Some("Editor"));
+            assert_eq!(group.members[0].label_emoji.as_deref(), Some("📰"));
+            assert_eq!(group.members[1].label, None);
+            assert_eq!(group.members[1].joined_at_revision, 2);
+            assert!(group.is_pending(Aci::from_uuid_bytes(INVITED_BY_ACI).into()));
+            assert!(group.is_pending(Pni::from_uuid_bytes(INVITED_BY_PNI).into()));
+            assert!(group
+                .pending_members
+                .iter()
+                .all(|p| p.added_by_aci == admin));
+            assert_eq!(
+                group.requesting_members[0].aci,
+                Aci::from_uuid_bytes(REQUESTER)
+            );
+            assert_eq!(group.invite_link_password, vec![9; 16]);
+            assert_eq!(
+                group.access_control,
+                Some(AccessControl {
+                    attributes: AccessRequired::Administrator,
+                    members: AccessRequired::Member,
+                    add_from_invite_link: AccessRequired::Unsatisfiable,
+                    member_label: default_access_required(),
+                })
+            );
+        }
+
+        #[test]
+        fn the_group_server_still_has_the_last_word() {
+            let group = restored(Some(announcement_group()));
+
+            assert!(group.needs_hydration);
+            assert!(group.members.iter().all(|m| m.profile_key.is_none()));
+            assert!(group
+                .requesting_members
+                .iter()
+                .all(|r| r.profile_key.is_none()));
+        }
+
+        #[test]
+        fn what_only_this_account_knows_comes_from_the_group_record() {
+            let group = restored(Some(announcement_group()));
+
+            assert!(group.blocked);
+            assert!(group.hide_story);
+            assert!(!group.whitelisted);
+        }
+
+        #[test]
+        fn a_malformed_id_drops_only_its_own_entry() {
+            let mut snapshot = announcement_group();
+            snapshot
+                .members
+                .push(backup_member(vec![7; 15], BackupRole::Administrator));
+            snapshot.members_pending_profile_key[0].added_by_user_id = vec![1; 3];
+            snapshot.members_pending_admin_approval[0].user_id = Vec::new();
+
+            let group = restored(Some(snapshot));
+
+            assert_eq!(group.members.len(), 2);
+            assert_eq!(group.pending_members.len(), 1);
+            assert!(group.requesting_members.is_empty());
+        }
+
+        #[test]
+        fn an_unknown_role_is_no_admin() {
+            let mut snapshot = announcement_group();
+            snapshot.members[0].role = BackupRole::Unknown as i32;
+
+            let group = restored(Some(snapshot));
+
+            assert_eq!(group.members[0].role, Role::Unknown);
+            assert!(!group.is_admin(Aci::from_uuid_bytes(ADMIN)));
+        }
+
+        #[test]
+        fn a_group_without_a_snapshot_waits_for_the_server() {
+            let group = restored(None);
+
+            assert_eq!(group.title, None);
+            assert_eq!(group.avatar, None);
+            assert_eq!(group.revision, 0);
+            assert!(group.members.is_empty());
+            assert!(!group.announcements_only);
+            assert!(group.needs_hydration);
+        }
     }
 
     /// A mentioning body: one U+FFFC placeholder, with the target carried
