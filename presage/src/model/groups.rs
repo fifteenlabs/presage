@@ -488,34 +488,30 @@ mod tests {
     /// Members and requests saved while `profile_key` was a bare `ProfileKey`.
     #[test]
     fn a_stored_profile_key_reads_back() {
-        let key = ProfileKey::create([7; 32]);
-        let stored = |mut row: serde_json::Value| {
-            row["profile_key"] = serde_json::to_value(key).unwrap();
-            row
-        };
-        let member = stored(
-            serde_json::to_value(Member {
-                aci: Aci::from(Uuid::from_u128(1)),
-                role: Role::Default,
-                profile_key: None,
-                joined_at_revision: 0,
-                label: None,
-                label_emoji: None,
-            })
-            .unwrap(),
-        );
-        let request = stored(
-            serde_json::to_value(RequestingMember {
-                aci: Aci::from(Uuid::from_u128(2)),
-                profile_key: None,
-                timestamp: 0,
-            })
-            .unwrap(),
-        );
+        /// `row` as saved with a bare key, read back from bytes as the store
+        /// reads it: `serde_aci` borrows, so `from_value` would refuse it.
+        fn stored_with_bare_key<T>(row: T) -> T
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned,
+        {
+            let mut json = serde_json::to_value(row).unwrap();
+            json["profile_key"] = serde_json::to_value(ProfileKey::create([7; 32])).unwrap();
+            serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap()
+        }
 
-        let member: Member = serde_json::from_slice(&serde_json::to_vec(&member).unwrap()).unwrap();
-        let request: RequestingMember =
-            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        let member = stored_with_bare_key(Member {
+            aci: Aci::from(Uuid::from_u128(1)),
+            role: Role::Default,
+            profile_key: None,
+            joined_at_revision: 0,
+            label: None,
+            label_emoji: None,
+        });
+        let request = stored_with_bare_key(RequestingMember {
+            aci: Aci::from(Uuid::from_u128(2)),
+            profile_key: None,
+            timestamp: 0,
+        });
 
         assert_eq!(member.profile_key.map(|k| k.get_bytes()), Some([7; 32]));
         assert_eq!(request.profile_key.map(|k| k.get_bytes()), Some([7; 32]));

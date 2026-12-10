@@ -23,7 +23,9 @@ use libsignal_service::{
     ServiceIdExt,
 };
 
-use super::group_change::{aci_bytes, group_operations, plan_group_update, GroupUpdate};
+use super::group_change::{
+    access_level, aci_bytes, group_operations, plan_group_update, GroupUpdate,
+};
 use super::ChatItem;
 use crate::model::groups::{
     default_access_required, AccessControl, Group, Member, PendingMember, RequestingMember,
@@ -1456,7 +1458,7 @@ fn non_empty(text: &str) -> Option<String> {
 fn member(member: &backup::group::Member) -> Option<Member> {
     Some(Member {
         aci: aci_bytes(&member.user_id)?,
-        role: role(member.role()),
+        role: role(member.role),
         profile_key: None,
         joined_at_revision: member.joined_at_version,
         label: non_empty(&member.label_string),
@@ -1467,41 +1469,27 @@ fn member(member: &backup::group::Member) -> Option<Member> {
 /// An invitee, who may be named by ACI or by PNI.
 fn pending_member(invite: &backup::group::MemberPendingProfileKey) -> Option<PendingMember> {
     let invitee = invite.member.as_ref()?;
-    let service_id = ServiceId::parse_from_service_id_binary(&invitee.user_id)?;
-    Some(PendingMember {
-        uuid: service_id.raw_uuid(),
-        service_id_type: service_id.kind().into(),
-        role: role(invitee.role()),
+    let pending = libsignal_service::groups_v2::PendingMember {
+        address: ServiceId::parse_from_service_id_binary(&invitee.user_id)?,
+        role: role(invitee.role),
         added_by_aci: aci_bytes(&invite.added_by_user_id)?,
         timestamp: invite.timestamp,
-    })
+    };
+    Some(pending.into())
 }
 
-fn role(role: backup::group::member::Role) -> Role {
-    match role {
-        backup::group::member::Role::Unknown => Role::Unknown,
-        backup::group::member::Role::Default => Role::Default,
-        backup::group::member::Role::Administrator => Role::Administrator,
-    }
+/// A backup role has the wire `Role`'s numbering.
+fn role(role: i32) -> Role {
+    Role::try_from(role).unwrap_or(Role::Unknown)
 }
 
 fn access_control(rules: &backup::group::AccessControl) -> AccessControl {
+    let access = |level| access_level(level).unwrap_or(AccessRequired::Unknown);
     AccessControl {
-        attributes: access_required(rules.attributes()),
-        members: access_required(rules.members()),
-        add_from_invite_link: access_required(rules.add_from_invite_link()),
+        attributes: access(rules.attributes),
+        members: access(rules.members),
+        add_from_invite_link: access(rules.add_from_invite_link),
         member_label: default_access_required(),
-    }
-}
-
-fn access_required(access: backup::group::access_control::AccessRequired) -> AccessRequired {
-    use backup::group::access_control::AccessRequired as Backup;
-    match access {
-        Backup::Unknown => AccessRequired::Unknown,
-        Backup::Any => AccessRequired::Any,
-        Backup::Member => AccessRequired::Member,
-        Backup::Administrator => AccessRequired::Administrator,
-        Backup::Unsatisfiable => AccessRequired::Unsatisfiable,
     }
 }
 
@@ -1515,7 +1503,6 @@ fn access_required(access: backup::group::access_control::AccessRequired) -> Acc
 pub fn account_profile(account: &backup::AccountData) -> libsignal_service::Profile {
     use libsignal_service::profile_name::ProfileName;
 
-    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
     let name = Some(ProfileName {
         given_name: account.given_name.clone(),
         family_name: non_empty(&account.family_name),
