@@ -192,6 +192,14 @@ impl Group {
         self.is_member(self_aci) || self.is_pending(ServiceId::from(self_aci))
     }
 
+    /// Whether this copy already holds the group at `revision`, so the group
+    /// server need not be asked. A copy still waiting for the server never
+    /// does, whatever revision it carries: one restored from a backup has the
+    /// snapshot's revision but neither profile keys nor an avatar download.
+    pub fn is_current_at(&self, revision: u32) -> bool {
+        !self.needs_hydration && self.revision >= revision
+    }
+
     /// The members whose labels handing member labels to administrators takes
     /// away. Signal-Desktop's `buildAccessControlMemberLabelChange` and
     /// Signal-Android's `updateMemberLabelRights` clear these in the same change;
@@ -218,8 +226,10 @@ impl Group {
     /// What the stored copy becomes once this account has left, at `revision`
     /// when the server named one, with `promoted` made administrators on the way
     /// out — the server will not tell this account any more, so the change is
-    /// applied by hand.
+    /// applied by hand, and the copy stops waiting for a hydration the server
+    /// will never grant.
     pub(crate) fn mark_left(&mut self, self_aci: Aci, promoted: &[Aci], revision: Option<u32>) {
+        self.needs_hydration = false;
         self.members.retain(|m| m.aci != self_aci);
         self.pending_members
             .retain(|p| p.service_id() != ServiceId::from(self_aci));
@@ -241,7 +251,6 @@ impl Group {
     /// will not say what the current one is.
     pub(crate) fn mark_denied(&mut self, self_aci: Aci) {
         self.mark_left(self_aci, &[], None);
-        self.needs_hydration = false;
     }
 
     /// The server's copy of a group, keeping what only this device knows.
@@ -483,6 +492,50 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+    }
+
+    fn restored_with(members: &[Aci]) -> Group {
+        Group {
+            revision: 17,
+            members: members
+                .iter()
+                .map(|&aci| Member {
+                    aci,
+                    role: Role::Default,
+                    profile_key: None,
+                    joined_at_revision: 0,
+                    label: None,
+                    label_emoji: None,
+                })
+                .collect(),
+            needs_hydration: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_copy_waiting_for_the_server_is_never_current() {
+        let mut group = restored_with(&[]);
+        assert!(!group.is_current_at(0));
+        assert!(!group.is_current_at(17));
+
+        group.needs_hydration = false;
+        assert!(group.is_current_at(17));
+        assert!(!group.is_current_at(18));
+    }
+
+    #[test]
+    fn leaving_a_restored_group_stops_waiting_for_the_server() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let other = Aci::from(Uuid::from_u128(2));
+        let mut group = restored_with(&[me, other]);
+
+        group.mark_left(me, &[], Some(18));
+
+        assert!(!group.needs_hydration);
+        assert!(!group.is_active(me));
+        assert!(group.is_member(other));
+        assert_eq!(group.revision, 18);
     }
 
     /// Members and requests saved while `profile_key` was a bare `ProfileKey`.
