@@ -1056,7 +1056,7 @@ impl<S: Store> Manager<S, Registered> {
         let local = load_group(&self.store, master_key_bytes).await;
         let group = if local
             .as_ref()
-            .is_some_and(|group| group.revision >= context.revision())
+            .is_some_and(|group| group.is_current_at(context.revision()))
         {
             local
         } else {
@@ -3924,7 +3924,7 @@ async fn upsert_group<S: Store>(
     let local = load_group(store, master_key).await;
     if local
         .as_ref()
-        .is_some_and(|group| group.revision >= *revision)
+        .is_some_and(|group| group.is_current_at(*revision))
     {
         return Ok(local);
     }
