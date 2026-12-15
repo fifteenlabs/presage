@@ -292,6 +292,17 @@ impl ContentsStore for SqliteStore {
         Ok(res.rows_affected() > 0)
     }
 
+    async fn restore_backup_deletion(
+        &self,
+        thread: &Thread,
+        ts: u64,
+        _author: &ServiceId,
+        _deleted_at_ms: u64,
+    ) -> Result<(), Self::ContentsStoreError> {
+        self.clone().delete_message(thread, ts).await?;
+        Ok(())
+    }
+
     async fn message(
         &self,
         thread: &Thread,
@@ -1002,6 +1013,49 @@ mod test {
 
         assert!(store.upsert_profile_key(&uuid, key).await?);
         assert!(store.upsert_profile_key(&uuid, key).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_deletion_removes_the_empty_row() -> Result<(), Box<dyn std::error::Error>> {
+        use presage::libsignal_service::{
+            content::ContentBody, protocol::Aci, push_service::DEFAULT_DEVICE_ID,
+        };
+        use presage::proto::DataMessage;
+
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let author = ServiceId::Aci(Aci::from(Uuid::from_u128(1)));
+        let thread = Thread::Contact(author);
+        let at = chrono::DateTime::from_timestamp_millis(1_000).ok_or("timestamp")?;
+        let tombstone = Content {
+            metadata: Metadata {
+                sender: author,
+                destination: author,
+                sender_device: *DEFAULT_DEVICE_ID,
+                client_timestamp: at,
+                server_timestamp: at,
+                server_delivered_timestamp: None,
+                urgent: true,
+                needs_receipt: false,
+                unidentified_sender: false,
+                was_plaintext: false,
+                server_guid: None,
+                report_spam_token: None,
+                pni_verified: None,
+            },
+            body: ContentBody::DataMessage(DataMessage {
+                timestamp: Some(1_000),
+                ..Default::default()
+            }),
+        };
+
+        store.save_message(&thread, tombstone).await?;
+        assert!(store.message(&thread, 1_000).await?.is_some());
+        store
+            .restore_backup_deletion(&thread, 1_000, &author, 1_001)
+            .await?;
+        assert!(store.message(&thread, 1_000).await?.is_none());
 
         Ok(())
     }
