@@ -3579,6 +3579,20 @@ impl<S: Store> Manager<S, Registered> {
                 warn!(%e, "backup import: failed to restore pin");
             }
         }
+        if let Some(deletion) = convert::chat_item_deletion(&item, recipients, chats, aci) {
+            if let Err(e) = self
+                .store
+                .restore_backup_deletion(
+                    &deletion.thread,
+                    deletion.ts,
+                    &deletion.author,
+                    deletion.deleted_at_ms,
+                )
+                .await
+            {
+                warn!(%e, "backup import: failed to restore a deleted message");
+            }
+        }
         Ok(rows)
     }
 }

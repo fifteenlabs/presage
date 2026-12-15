@@ -476,6 +476,19 @@ pub trait ContentsStore: Send + Sync {
         async { Ok(()) }
     }
 
+    /// Mark the row addressed by `thread`, `ts` and `author` deleted for
+    /// everyone, as a backup `RemoteDeletedMessage` or `AdminDeletedMessage`
+    /// records it. Default no-op, like [`Self::restore_backup_message_state`].
+    fn restore_backup_deletion(
+        &self,
+        _thread: &Thread,
+        _ts: u64,
+        _author: &ServiceId,
+        _deleted_at_ms: u64,
+    ) -> impl Future<Output = Result<(), Self::ContentsStoreError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Look up the canonical call history entry for a given `call_id`.
     /// Returns `None` when no entry exists for this id.
     ///
