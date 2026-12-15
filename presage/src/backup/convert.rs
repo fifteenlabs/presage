@@ -1973,12 +1973,15 @@ mod tests {
         HashMap::from([(10, sender_thread())])
     }
 
+    fn all_chats() -> HashMap<u64, Thread> {
+        sender_chats().into_iter().chain(group_chats()).collect()
+    }
+
     fn imported(item: &ChatItem) -> Vec<ImportedContent> {
-        let chats: HashMap<u64, Thread> = sender_chats().into_iter().chain(group_chats()).collect();
         chat_item_to_contents(
             item,
             &sender_recipients(),
-            &chats,
+            &all_chats(),
             &mut HashMap::new(),
             our_aci(),
         )
@@ -2811,36 +2814,36 @@ mod tests {
     }
 
     fn admin_deleted(mut item: ChatItem) -> ChatItem {
-        item.item = Some(Item::AdminDeletedMessage(backup::AdminDeletedMessage {
-            admin_id: 1,
-        }));
+        item.item = Some(Item::AdminDeletedMessage(Default::default()));
         item
     }
 
     fn deletion_of(item: &ChatItem) -> Option<BackupDeletion> {
-        let chats: HashMap<u64, Thread> = sender_chats().into_iter().chain(group_chats()).collect();
-        chat_item_deletion(item, &sender_recipients(), &chats, our_aci())
+        chat_item_deletion(item, &sender_recipients(), &all_chats(), our_aci())
     }
 
+    /// The row carries no group context: an empty group `DataMessage` with one
+    /// reads as a group update that changed nothing, which stores may drop.
     #[test]
     fn a_deleted_message_leaves_an_empty_row_marked_deleted() {
+        let mut in_group = remote_deleted(incoming_item());
+        in_group.chat_id = 20;
         for item in [
             remote_deleted(incoming_item()),
             admin_deleted(incoming_item()),
+            in_group,
         ] {
-            let rows = imported(&item);
-            assert_eq!(rows.len(), 1, "one row where the message was");
-            let row = &rows[0];
-            match &row.content.body {
-                ContentBody::DataMessage(dm) => assert_eq!(
-                    dm,
-                    &DataMessage {
-                        timestamp: Some(item.date_sent),
-                        ..Default::default()
-                    }
-                ),
-                other => panic!("expected a DataMessage, got {other:?}"),
-            }
+            let row = imported_row(&item);
+            let ContentBody::DataMessage(dm) = &row.content.body else {
+                panic!("expected a DataMessage, got {:?}", row.content.body);
+            };
+            assert_eq!(
+                dm,
+                &DataMessage {
+                    timestamp: Some(item.date_sent),
+                    ..Default::default()
+                }
+            );
             assert_eq!(row.received_at_ms, 1700000000001);
 
             let deletion = deletion_of(&item).expect("deletion");
@@ -2855,33 +2858,18 @@ mod tests {
     fn a_message_we_deleted_is_a_sync_transcript_from_us() {
         let mut item = remote_deleted(incoming_item());
         item.directional_details = Some(DirectionalDetails::Outgoing(Default::default()));
-        let rows = imported(&item);
-        assert_eq!(rows.len(), 1);
+        let row = imported_row(&item);
         assert!(matches!(
-            rows[0].content.body,
-            ContentBody::SynchronizeMessage(_)
+            row.content.body,
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(_)),
+                ..
+            })
         ));
-        let deletion = deletion_of(&item).expect("deletion");
-        assert_eq!(deletion.author, ServiceId::Aci(our_aci()));
-        assert_eq!(deletion.author, rows[0].content.metadata.sender);
-    }
-
-    /// An empty group `DataMessage` with a group context reads as a group
-    /// update that changed nothing, which stores may drop.
-    #[test]
-    fn a_deleted_group_message_carries_no_group_context() {
-        let mut item = remote_deleted(incoming_item());
-        item.chat_id = 20;
-        let rows = imported(&item);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].thread, Thread::Group(GROUP_KEY));
-        match &rows[0].content.body {
-            ContentBody::DataMessage(dm) => assert!(dm.group_v2.is_none()),
-            other => panic!("expected a DataMessage, got {other:?}"),
-        }
+        assert_eq!(row.content.metadata.sender, ServiceId::Aci(our_aci()));
         assert_eq!(
-            deletion_of(&item).expect("deletion").thread,
-            Thread::Group(GROUP_KEY)
+            deletion_of(&item).expect("deletion").author,
+            row.content.metadata.sender
         );
     }
 
