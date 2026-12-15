@@ -416,6 +416,9 @@ pub fn chat_item_to_contents(
         Some(Item::ViewOnceMessage(vo)) => {
             view_once_message_to_contents(vo, item, &thread, recipients, our_aci, timestamp)
         }
+        Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => {
+            deleted_message_to_contents(item, &thread, recipients, our_aci, timestamp)
+        }
         Some(Item::UpdateMessage(cu)) => match cu.update.as_ref() {
             Some(Update::IndividualCall(_)) => {
                 individual_call_to_contents(cu, &thread, our_aci, timestamp)
@@ -724,6 +727,37 @@ pub fn chat_item_pin(
     })
 }
 
+/// A message deleted for everyone, addressed like the row the importer stored
+/// for it.
+pub struct BackupDeletion {
+    pub thread: Thread,
+    pub ts: u64,
+    pub author: ServiceId,
+    /// The backup doesn't record when it was deleted, so this is when the
+    /// message arrived.
+    pub deleted_at_ms: u64,
+}
+
+pub fn chat_item_deletion(
+    item: &ChatItem,
+    recipients: &HashMap<u64, RecipientInfo>,
+    chats: &HashMap<u64, Thread>,
+    our_aci: Aci,
+) -> Option<BackupDeletion> {
+    if !matches!(
+        item.item,
+        Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_))
+    ) {
+        return None;
+    }
+    Some(BackupDeletion {
+        thread: chats.get(&item.chat_id).cloned()?,
+        ts: chat_item_sent_ms(item),
+        author: message_sender(item, recipients, our_aci)?,
+        deleted_at_ms: arrival_ms(item),
+    })
+}
+
 /// An edited message and the versions it replaced, addressed like the row
 /// the importer stored for it.
 #[derive(Debug, Clone)]
@@ -937,6 +971,22 @@ fn view_once_message_to_contents(
         our_aci,
         timestamp,
     )
+}
+
+/// The backup keeps nothing of what a deleted message said, so its row is an
+/// empty message that [`chat_item_deletion`] marks deleted.
+fn deleted_message_to_contents(
+    item: &ChatItem,
+    thread: &Thread,
+    recipients: &HashMap<u64, RecipientInfo>,
+    our_aci: Aci,
+    timestamp: u64,
+) -> Vec<ImportedContent> {
+    let dm = DataMessage {
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+    wrap_dm_with_reactions(dm, &[], item, thread, recipients, our_aci, timestamp)
 }
 
 /// Who sent a message item, as the row stored for it records: ourselves for
@@ -1923,12 +1973,15 @@ mod tests {
         HashMap::from([(10, sender_thread())])
     }
 
+    fn all_chats() -> HashMap<u64, Thread> {
+        sender_chats().into_iter().chain(group_chats()).collect()
+    }
+
     fn imported(item: &ChatItem) -> Vec<ImportedContent> {
-        let chats: HashMap<u64, Thread> = sender_chats().into_iter().chain(group_chats()).collect();
         chat_item_to_contents(
             item,
             &sender_recipients(),
-            &chats,
+            &all_chats(),
             &mut HashMap::new(),
             our_aci(),
         )
@@ -2753,6 +2806,83 @@ mod tests {
             pin_of(&poll).is_none(),
             "kind the importer stores no row for"
         );
+    }
+
+    fn remote_deleted(mut item: ChatItem) -> ChatItem {
+        item.item = Some(Item::RemoteDeletedMessage(Default::default()));
+        item
+    }
+
+    fn admin_deleted(mut item: ChatItem) -> ChatItem {
+        item.item = Some(Item::AdminDeletedMessage(Default::default()));
+        item
+    }
+
+    fn deletion_of(item: &ChatItem) -> Option<BackupDeletion> {
+        chat_item_deletion(item, &sender_recipients(), &all_chats(), our_aci())
+    }
+
+    /// The row carries no group context: an empty group `DataMessage` with one
+    /// reads as a group update that changed nothing, which stores may drop.
+    #[test]
+    fn a_deleted_message_leaves_an_empty_row_marked_deleted() {
+        let mut in_group = remote_deleted(incoming_item());
+        in_group.chat_id = 20;
+        for item in [
+            remote_deleted(incoming_item()),
+            admin_deleted(incoming_item()),
+            in_group,
+        ] {
+            let row = imported_row(&item);
+            let ContentBody::DataMessage(dm) = &row.content.body else {
+                panic!("expected a DataMessage, got {:?}", row.content.body);
+            };
+            assert_eq!(
+                dm,
+                &DataMessage {
+                    timestamp: Some(item.date_sent),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(row.received_at_ms, 1700000000001);
+
+            let deletion = deletion_of(&item).expect("deletion");
+            assert_eq!(deletion.thread, row.thread);
+            assert_eq!(deletion.ts, item.date_sent);
+            assert_eq!(deletion.author, row.content.metadata.sender);
+            assert_eq!(deletion.deleted_at_ms, row.received_at_ms);
+        }
+    }
+
+    #[test]
+    fn a_message_we_deleted_is_a_sync_transcript_from_us() {
+        let mut item = remote_deleted(incoming_item());
+        item.directional_details = Some(DirectionalDetails::Outgoing(Default::default()));
+        let row = imported_row(&item);
+        assert!(matches!(
+            row.content.body,
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(_)),
+                ..
+            })
+        ));
+        assert_eq!(row.content.metadata.sender, ServiceId::Aci(our_aci()));
+        assert_eq!(
+            deletion_of(&item).expect("deletion").author,
+            row.content.metadata.sender
+        );
+    }
+
+    #[test]
+    fn no_deletion_without_a_deleted_row() {
+        let mut item = incoming_item();
+        item.item = Some(text_message("hi"));
+        assert!(deletion_of(&item).is_none(), "not deleted");
+
+        let mut unresolved = remote_deleted(incoming_item());
+        unresolved.author_id = 99;
+        assert!(imported(&unresolved).is_empty(), "no row stored");
+        assert!(deletion_of(&unresolved).is_none(), "nothing to mark");
     }
 
     fn transit_photo(cdn_key: &str) -> backup::MessageAttachment {
