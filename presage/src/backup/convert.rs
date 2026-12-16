@@ -683,6 +683,21 @@ pub fn chat_item_backup_states(
         .collect()
 }
 
+/// The thread, sent timestamp and sender the importer stored a message's row
+/// under, which a restore hook needs to find that row again.
+fn stored_row_address(
+    item: &ChatItem,
+    recipients: &HashMap<u64, RecipientInfo>,
+    chats: &HashMap<u64, Thread>,
+    our_aci: Aci,
+) -> Option<(Thread, u64, ServiceId)> {
+    Some((
+        chats.get(&item.chat_id).cloned()?,
+        chat_item_sent_ms(item),
+        message_sender(item, recipients, our_aci)?,
+    ))
+}
+
 /// A message that is pinned on the primary device, addressed like the row the
 /// importer stored for it.
 pub struct BackupPin {
@@ -715,10 +730,11 @@ pub fn chat_item_pin(
     ) {
         return None;
     }
+    let (thread, ts, author) = stored_row_address(item, recipients, chats, our_aci)?;
     Some(BackupPin {
-        thread: chats.get(&item.chat_id).cloned()?,
-        ts: chat_item_sent_ms(item),
-        author: message_sender(item, recipients, our_aci)?,
+        thread,
+        ts,
+        author,
         pinned_at_ms: pin.pinned_at_timestamp,
         expires_at_ms: match pin.pin_expiry {
             Some(PinExpiry::PinExpiresAtTimestamp(at)) => Some(at),
@@ -750,10 +766,11 @@ pub fn chat_item_deletion(
     ) {
         return None;
     }
+    let (thread, ts, author) = stored_row_address(item, recipients, chats, our_aci)?;
     Some(BackupDeletion {
-        thread: chats.get(&item.chat_id).cloned()?,
-        ts: chat_item_sent_ms(item),
-        author: message_sender(item, recipients, our_aci)?,
+        thread,
+        ts,
+        author,
         deleted_at_ms: arrival_ms(item),
     })
 }
@@ -792,10 +809,11 @@ pub fn chat_item_edit(
     if item.revisions.is_empty() || !matches!(item.item, Some(Item::StandardMessage(_))) {
         return None;
     }
+    let (thread, ts, author) = stored_row_address(item, recipients, chats, our_aci)?;
     Some(BackupEdit {
-        thread: chats.get(&item.chat_id).cloned()?,
-        ts: chat_item_sent_ms(item),
-        author: message_sender(item, recipients, our_aci)?,
+        thread,
+        ts,
+        author,
         edited_at_ms: item.date_sent,
         earlier: item
             .revisions
