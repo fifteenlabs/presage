@@ -339,6 +339,19 @@ fn disappearing_since(item: &ChatItem) -> Option<u64> {
     expire_timer_secs(item).and(countdown_start(item))
 }
 
+/// Whether a disappearing message's countdown had run out by `now_ms`, so it
+/// is already gone from the phone. Signal-Desktop leaves such a message out of
+/// an import, and so does this: Signal-Android's link backup leaves out only
+/// what had expired when it exported, so a message that expires in the minutes
+/// before the import still arrives. A message is due at its deadline, as the
+/// stores' own expiry has it.
+pub fn expired_before(item: &ChatItem, now_ms: u64) -> bool {
+    match (expire_timer_secs(item), countdown_start(item)) {
+        (Some(secs), Some(started_ms)) => started_ms + u64::from(secs) * 1000 <= now_ms,
+        _ => false,
+    }
+}
+
 /// Converts a single backup `ChatItem` into zero or more rows to import.
 ///
 /// Returns the main message first, then one entry per reaction and one hidden
@@ -3274,5 +3287,25 @@ mod tests {
         };
         assert_eq!(row_timer(&imported(&under_a_second)[0]), None);
         assert_eq!(received_start(&under_a_second), None);
+    }
+
+    #[test]
+    fn a_message_whose_countdown_ran_out_before_the_import_has_expired() {
+        let item = disappearing(text_item(), Some(1700000005000));
+        let due = 1700000005000 + WEEK_MS;
+        assert!(!expired_before(&item, due - 1));
+        assert!(expired_before(&item, due));
+        assert!(
+            expired_before(&sent_by_us(disappearing(text_item(), None)), due),
+            "ours counts from when it was sent"
+        );
+        assert!(
+            !expired_before(&unread(disappearing(text_item(), None)), u64::MAX),
+            "an unread message has not started"
+        );
+        assert!(
+            !expired_before(&text_item(), u64::MAX),
+            "a message without a timer never expires"
+        );
     }
 }

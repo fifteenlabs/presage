@@ -3319,6 +3319,10 @@ impl<S: Store> Manager<S, Registered> {
         let mut rows = 0usize;
         let mut edits = Vec::new();
         let mut own_avatar_url = None;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Time went backwards")
+            .as_millis() as u64;
 
         while let Some(frame) = frames
             .next()
@@ -3397,6 +3401,11 @@ impl<S: Store> Manager<S, Registered> {
                 }
                 Some(FrameItem::ChatItem(ci)) => {
                     chat_items += 1;
+                    // A disappearing message that is already gone from the
+                    // phone stores nothing: no row, and no state for one.
+                    if convert::expired_before(&ci, now_ms) {
+                        continue;
+                    }
                     for item in convert::coalesce_group_changes(&mut pending_group_change, ci) {
                         rows += self
                             .import_chat_item(
