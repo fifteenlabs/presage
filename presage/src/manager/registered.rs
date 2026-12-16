@@ -3396,6 +3396,9 @@ impl<S: Store> Manager<S, Registered> {
                 }
                 Some(FrameItem::Chat(c)) => {
                     if let Some((id, thread)) = convert::chat_to_thread(&c, &recipients) {
+                        if let Thread::Contact(service_id) = &thread {
+                            self.import_chat_timer(service_id, &c).await;
+                        }
                         chats.insert(id, thread);
                     }
                 }
@@ -3486,6 +3489,30 @@ impl<S: Store> Manager<S, Registered> {
         let privacy = LinkedPrivacy::from_backup(settings);
         if let Err(e) = self.store.store_linked_privacy(&privacy).await {
             warn!(%e, "backup import: failed to save the account's receipt settings");
+        }
+    }
+
+    /// Gives a 1:1 chat's contact the chat's disappearing-message timer and
+    /// version. Not through `update_expire_timer`, which keeps a stored
+    /// version at or above the incoming one: the contact holds only the
+    /// placeholder its Recipient frame stored. A chat with no contact row,
+    /// Note to Self, keeps nothing. Not worth failing the import over.
+    async fn import_chat_timer(
+        &mut self,
+        service_id: &ServiceId,
+        chat: &libsignal_service::proto::backup::Chat,
+    ) {
+        let mut contact = match self.store.contact_by_id(service_id).await {
+            Ok(Some(contact)) => contact,
+            Ok(None) => return,
+            Err(e) => {
+                warn!(%e, "backup import: failed to load a chat's contact");
+                return;
+            }
+        };
+        convert::restore_chat_timer(&mut contact, chat);
+        if let Err(e) = self.store.save_contact(&contact).await {
+            warn!(%e, "backup import: failed to restore a chat's disappearing timer");
         }
     }
 

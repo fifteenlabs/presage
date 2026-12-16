@@ -75,6 +75,18 @@ pub fn chat_to_thread(
     Some((chat.id, thread))
 }
 
+/// Gives a 1:1 chat's contact the disappearing-message timer its backed-up
+/// chat has, whatever version the contact holds: the import runs while
+/// linking, before any message could have changed the timer, so the version
+/// the contact holds is the placeholder [`recipient_to_contact`] gave it. A
+/// version of 0 is one the backup left out, and counts as 1, the version a
+/// chat starts at, as Signal-Desktop reads it. Stored as 0, it would let a
+/// timer change that carries no version count as newer.
+pub fn restore_chat_timer(contact: &mut crate::model::contacts::Contact, chat: &backup::Chat) {
+    contact.expire_timer = chat.expiration_timer_ms.map_or(0, |ms| (ms / 1000) as u32);
+    contact.expire_timer_version = chat.expire_timer_version.max(1);
+}
+
 /// Converts a backup `FilePointer` (CDN-hosted attachment) to a wire-format `AttachmentPointer`.
 /// Returns `None` if no transit CDN location is available (local-only backup attachment).
 fn file_pointer_to_attachment_pointer(
@@ -1471,9 +1483,13 @@ pub fn recipient_to_contact(r: &backup::Recipient) -> Option<crate::model::conta
         name,
         verified: Default::default(),
         profile_key: c.profile_key.clone().unwrap_or_default(),
+        // The contact's Chat frame, read after its Recipient, replaces both
+        // (`restore_chat_timer`). A contact without a chat keeps the timer a
+        // chat starts with, at the version Signal-Desktop and Signal-Android
+        // start it at, so the contact's first timer change, version 2, is
+        // newer.
         expire_timer: 0,
-        // Matches the model's serde default (`default_expire_timer_version`).
-        expire_timer_version: 2,
+        expire_timer_version: 1,
         inbox_position: 0,
         avatar: None,
         pni,
@@ -3306,6 +3322,35 @@ mod tests {
         assert!(
             !expired_before(&text_item(), u64::MAX),
             "a message without a timer never expires"
+        );
+    }
+
+    #[test]
+    fn a_backed_up_chat_gives_its_contact_the_chat_timer_and_version() {
+        let mut contact = recipient_to_contact(&contact_recipient()).expect("contact");
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (0, 1),
+            "a contact starts where a chat does, so its first timer change is newer"
+        );
+        restore_chat_timer(
+            &mut contact,
+            &backup::Chat {
+                expiration_timer_ms: Some(WEEK_MS),
+                expire_timer_version: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (604_800, 1),
+            "a chat still at its first version keeps its timer"
+        );
+        restore_chat_timer(&mut contact, &backup::Chat::default());
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (0, 1),
+            "no timer, and a version the backup left out counts as 1"
         );
     }
 }
