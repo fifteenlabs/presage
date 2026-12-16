@@ -3319,10 +3319,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut rows = 0usize;
         let mut edits = Vec::new();
         let mut own_avatar_url = None;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis() as u64;
+        let now_ms = unix_now_ms();
 
         while let Some(frame) = frames
             .next()
@@ -3550,11 +3547,13 @@ impl<S: Store> Manager<S, Registered> {
         edits: &mut Vec<BackupEdit>,
     ) -> Result<usize, Error<S::Error>> {
         let mut rows = 0;
+        let imported_at_ms = unix_now_ms();
         for convert::ImportedContent {
             content,
             thread,
             received_at_ms,
-        } in convert::chat_item_to_contents(&item, recipients, chats, group_ops, aci)
+        } in
+            convert::chat_item_to_contents(&item, recipients, chats, group_ops, aci, imported_at_ms)
         {
             // Synthesised sync `call_event` rows route through
             // `ingest_call_event` so the same load + state machine +
@@ -3576,7 +3575,7 @@ impl<S: Store> Manager<S, Registered> {
         // `Content` can carry — so linked history shows correct
         // unread badges and outgoing ticks. Arrival time came in
         // with the row itself, above.
-        for state in convert::chat_item_backup_states(&item, recipients, chats) {
+        for state in convert::chat_item_backup_states(&item, recipients, chats, imported_at_ms) {
             if let Err(e) = self
                 .store
                 .restore_backup_message_state(
@@ -4883,6 +4882,13 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_millis() as u64
 }
 
 /// The `expire_timer_version` to keep after a first-sight profile fetch: the incoming one
