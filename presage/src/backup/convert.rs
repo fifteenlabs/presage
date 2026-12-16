@@ -76,15 +76,24 @@ pub fn chat_to_thread(
 }
 
 /// Gives a 1:1 chat's contact the disappearing-message timer its backed-up
-/// chat has, whatever version the contact holds: the import runs while
-/// linking, before any message could have changed the timer, so the version
-/// the contact holds is the placeholder [`recipient_to_contact`] gave it. A
-/// version of 0 is one the backup left out, and counts as 1, the version a
-/// chat starts at, as Signal-Desktop reads it. Stored as 0, it would let a
-/// timer change that carries no version count as newer.
-pub fn restore_chat_timer(contact: &mut crate::model::contacts::Contact, chat: &backup::Chat) {
-    contact.expire_timer = chat.expiration_timer_ms.map_or(0, |ms| (ms / 1000) as u32);
-    contact.expire_timer_version = chat.expire_timer_version.max(1);
+/// chat has, whatever version the contact holds, and says whether that
+/// changed it. The import runs while linking, before any message is
+/// received, so nothing has set the contact's timer yet: neither its Recipient
+/// frame nor a storage-service record carries one. A version of 0 is one the
+/// backup left out, and counts as 1, the version a chat starts at, as
+/// Signal-Desktop reads it. Stored as 0, it would let a timer change that
+/// carries no version count as newer.
+pub fn restore_chat_timer(
+    contact: &mut crate::model::contacts::Contact,
+    chat: &backup::Chat,
+) -> bool {
+    let restored = (
+        timer_secs(chat.expiration_timer_ms).unwrap_or(0),
+        chat.expire_timer_version.max(1),
+    );
+    let changed = (contact.expire_timer, contact.expire_timer_version) != restored;
+    (contact.expire_timer, contact.expire_timer_version) = restored;
+    changed
 }
 
 /// Converts a backup `FilePointer` (CDN-hosted attachment) to a wire-format `AttachmentPointer`.
@@ -317,22 +326,21 @@ fn arrival_ms(item: &ChatItem) -> u64 {
     date_received.filter(|ms| *ms > 0).unwrap_or(item.date_sent)
 }
 
-/// How long a disappearing message lasts once its countdown starts, in the
-/// whole seconds the wire's `expire_timer` carries. `None` for a message
-/// that never disappears.
-fn expire_timer_secs(item: &ChatItem) -> Option<u32> {
-    item.expires_in_ms
-        .map(|ms| (ms / 1000) as u32)
-        .filter(|secs| *secs > 0)
+/// A disappearing-message timer the backup keeps in milliseconds, in the
+/// whole seconds the wire's `expire_timer` carries. `None` for no timer.
+fn timer_secs(ms: Option<u64>) -> Option<u32> {
+    ms.map(|ms| (ms / 1000) as u32).filter(|secs| *secs > 0)
 }
 
-/// When a message's disappearing countdown started on the primary. The
-/// backup records it in `expireStartDate`. Where it doesn't, the start is
-/// what Signal-Android's exporter would have written: the send time for a
-/// message we sent, and the arrival for one we received and read. A
-/// received message nobody read has not started: it starts when it is read
-/// here, as a live one does.
-fn countdown_start(item: &ChatItem) -> Option<u64> {
+/// When a disappearing message's countdown started on the primary, or `None`
+/// for a message with no countdown: one that never disappears, or one we
+/// received that nobody has read, which starts when it is read here, as a
+/// live one does. The backup records the start in `expireStartDate`. Where it
+/// doesn't, the start is what Signal-Android's exporter would have written:
+/// the send time for a message we sent, and the arrival for one we received
+/// and read.
+fn disappearing_since(item: &ChatItem) -> Option<u64> {
+    timer_secs(item.expires_in_ms)?;
     if let Some(started_ms) = item.expire_start_date.filter(|ms| *ms > 0) {
         return Some(started_ms);
     }
@@ -345,12 +353,6 @@ fn countdown_start(item: &ChatItem) -> Option<u64> {
     }
 }
 
-/// When a disappearing message's countdown started, or `None` for a message
-/// that has no countdown: one that never disappears, or one still unread.
-fn disappearing_since(item: &ChatItem) -> Option<u64> {
-    expire_timer_secs(item).and(countdown_start(item))
-}
-
 /// Whether a disappearing message's countdown had run out by `now_ms`, so it
 /// is already gone from the phone. Signal-Desktop leaves such a message out of
 /// an import, and so does this: Signal-Android's link backup leaves out only
@@ -358,10 +360,9 @@ fn disappearing_since(item: &ChatItem) -> Option<u64> {
 /// before the import still arrives. A message is due at its deadline, as the
 /// stores' own expiry has it.
 pub fn expired_before(item: &ChatItem, now_ms: u64) -> bool {
-    match (expire_timer_secs(item), countdown_start(item)) {
-        (Some(secs), Some(started_ms)) => started_ms + u64::from(secs) * 1000 <= now_ms,
-        _ => false,
-    }
+    timer_secs(item.expires_in_ms)
+        .zip(disappearing_since(item))
+        .is_some_and(|(secs, started_ms)| started_ms + u64::from(secs) * 1000 <= now_ms)
 }
 
 /// Converts a single backup `ChatItem` into zero or more rows to import.
@@ -984,7 +985,7 @@ fn edit_rows(
                     body: ContentBody::EditMessage(EditMessage {
                         target_sent_timestamp: Some(previous.date_sent),
                         data_message: Some(DataMessage {
-                            expire_timer: expire_timer_secs(item),
+                            expire_timer: timer_secs(item.expires_in_ms),
                             ..standard_data_message(sm, recipients, version.date_sent)
                         }),
                     }),
@@ -1107,7 +1108,7 @@ fn wrap_dm_with_reactions(
     };
 
     let dm = DataMessage {
-        expire_timer: expire_timer_secs(item),
+        expire_timer: timer_secs(item.expires_in_ms),
         ..dm
     };
     let mut results = vec![ImportedContent {
@@ -2362,20 +2363,24 @@ mod tests {
 
     /// The sender and inner `DataMessage` of the one row an update imports as,
     /// unwrapped from whichever envelope it was given.
+    fn row_message(row: &ImportedContent) -> Option<&DataMessage> {
+        match &row.content.body {
+            ContentBody::DataMessage(dm) => Some(dm),
+            ContentBody::EditMessage(edit) => edit.data_message.as_ref(),
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(sent)),
+                ..
+            }) => sent.message.as_ref(),
+            _ => None,
+        }
+    }
+
     fn imported_update(item: &ChatItem) -> (ServiceId, DataMessage) {
         let row = imported_row(item);
-        let sender = row.content.metadata.sender;
-        let dm = match row.content.body {
-            ContentBody::DataMessage(dm) => dm,
-            ContentBody::SynchronizeMessage(sync) => match sync.content {
-                Some(SyncContent::Sent(sent)) => {
-                    sent.message.expect("sent transcript carries the message")
-                }
-                other => panic!("expected a Sent transcript, got {other:?}"),
-            },
-            other => panic!("expected a DataMessage envelope, got {other:?}"),
-        };
-        (sender, dm)
+        let dm = row_message(&row)
+            .cloned()
+            .expect("a DataMessage or a Sent transcript");
+        (row.content.metadata.sender, dm)
     }
 
     fn imported_group_update(update: GroupUpdateKind) -> (ServiceId, DataMessage) {
@@ -3212,15 +3217,7 @@ mod tests {
     }
 
     fn row_timer(row: &ImportedContent) -> Option<u32> {
-        match &row.content.body {
-            ContentBody::DataMessage(dm) => dm.expire_timer,
-            ContentBody::EditMessage(edit) => edit.data_message.as_ref()?.expire_timer,
-            ContentBody::SynchronizeMessage(SyncMessage {
-                content: Some(SyncContent::Sent(sent)),
-                ..
-            }) => sent.message.as_ref()?.expire_timer,
-            other => panic!("unexpected row {other:?}"),
-        }
+        row_message(row)?.expire_timer
     }
 
     fn transcript_start(row: &ImportedContent) -> Option<u64> {
@@ -3333,20 +3330,24 @@ mod tests {
             (0, 1),
             "a contact starts where a chat does, so its first timer change is newer"
         );
-        restore_chat_timer(
+        assert!(
+            !restore_chat_timer(&mut contact, &backup::Chat::default()),
+            "a chat without a timer leaves a new contact as it was"
+        );
+        assert!(restore_chat_timer(
             &mut contact,
             &backup::Chat {
                 expiration_timer_ms: Some(WEEK_MS),
                 expire_timer_version: 1,
                 ..Default::default()
             },
-        );
+        ));
         assert_eq!(
             (contact.expire_timer, contact.expire_timer_version),
             (604_800, 1),
             "a chat still at its first version keeps its timer"
         );
-        restore_chat_timer(&mut contact, &backup::Chat::default());
+        assert!(restore_chat_timer(&mut contact, &backup::Chat::default()));
         assert_eq!(
             (contact.expire_timer, contact.expire_timer_version),
             (0, 1),

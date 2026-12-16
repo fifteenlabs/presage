@@ -3493,10 +3493,11 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     /// Gives a 1:1 chat's contact the chat's disappearing-message timer and
-    /// version. Not through `update_expire_timer`, which keeps a stored
-    /// version at or above the incoming one: the contact holds only the
-    /// placeholder its Recipient frame stored. A chat with no contact row,
-    /// Note to Self, keeps nothing. Not worth failing the import over.
+    /// version, saving the contact only when that changes it. Not through
+    /// `update_expire_timer`, which keeps a stored version at or above the
+    /// incoming one: nothing has set the contact's timer yet, so the version
+    /// it holds is only a placeholder. A chat with no contact row, Note to
+    /// Self, keeps nothing. Not worth failing the import over.
     async fn import_chat_timer(
         &mut self,
         service_id: &ServiceId,
@@ -3510,7 +3511,9 @@ impl<S: Store> Manager<S, Registered> {
                 return;
             }
         };
-        convert::restore_chat_timer(&mut contact, chat);
+        if !convert::restore_chat_timer(&mut contact, chat) {
+            return;
+        }
         if let Err(e) = self.store.save_contact(&contact).await {
             warn!(%e, "backup import: failed to restore a chat's disappearing timer");
         }
