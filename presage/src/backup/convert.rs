@@ -75,6 +75,27 @@ pub fn chat_to_thread(
     Some((chat.id, thread))
 }
 
+/// Gives a 1:1 chat's contact the disappearing-message timer its backed-up
+/// chat has, whatever version the contact holds, and says whether that
+/// changed it. The import runs while linking, before any message is
+/// received, so nothing has set the contact's timer yet: neither its Recipient
+/// frame nor a storage-service record carries one. A version of 0 is one the
+/// backup left out, and counts as 1, the version a chat starts at, as
+/// Signal-Desktop reads it. Stored as 0, it would let a timer change that
+/// carries no version count as newer.
+pub fn restore_chat_timer(
+    contact: &mut crate::model::contacts::Contact,
+    chat: &backup::Chat,
+) -> bool {
+    let restored = (
+        timer_secs(chat.expiration_timer_ms).unwrap_or(0),
+        chat.expire_timer_version.max(1),
+    );
+    let changed = (contact.expire_timer, contact.expire_timer_version) != restored;
+    (contact.expire_timer, contact.expire_timer_version) = restored;
+    changed
+}
+
 /// Converts a backup `FilePointer` (CDN-hosted attachment) to a wire-format `AttachmentPointer`.
 /// Returns `None` if no transit CDN location is available (local-only backup attachment).
 fn file_pointer_to_attachment_pointer(
@@ -304,6 +325,64 @@ fn arrival_ms(item: &ChatItem) -> u64 {
     date_received.filter(|ms| *ms > 0).unwrap_or(item.date_sent)
 }
 
+/// A disappearing-message timer the backup keeps in milliseconds, in the
+/// whole seconds the wire's `expire_timer` carries. `None` for no timer.
+fn timer_secs(ms: Option<u64>) -> Option<u32> {
+    ms.map(|ms| (ms / 1000) as u32).filter(|secs| *secs > 0)
+}
+
+/// When the primary started a disappearing message's countdown, as the
+/// backup records it in `expireStartDate`.
+fn recorded_start(item: &ChatItem) -> Option<u64> {
+    item.expire_start_date.filter(|ms| *ms > 0)
+}
+
+/// When a disappearing message's countdown starts on this device, or `None`
+/// for a message with no countdown: one that never disappears, or one whose
+/// countdown hasn't started on the primary either. That is the start the
+/// backup recorded. Where it recorded none, a countdown that should have
+/// started starts at `imported_at_ms`, as Signal-iOS's importer starts it:
+/// one we received and read, or one we sent that reached every recipient.
+/// Signal-Android's exporter fills in the start for exactly those two, so
+/// one still missing means the primary never started it. Backdating it to
+/// the message's arrival would delete here, or leave out of the import, a
+/// message the primary still shows. Any other message waits: a received one
+/// starts when it is read here, and one we sent that is pending or failed
+/// does not count down at all.
+fn disappearing_since(item: &ChatItem, imported_at_ms: u64) -> Option<u64> {
+    timer_secs(item.expires_in_ms)?;
+    if let Some(started_ms) = recorded_start(item) {
+        return Some(started_ms);
+    }
+    let started = match item.directional_details.as_ref()? {
+        DirectionalDetails::Outgoing(out) => out.send_status.iter().all(|status| {
+            !matches!(
+                status.delivery_status,
+                Some(
+                    backup::send_status::DeliveryStatus::Pending(_)
+                        | backup::send_status::DeliveryStatus::Failed(_)
+                )
+            )
+        }),
+        DirectionalDetails::Incoming(inc) => inc.read || opened_view_once(item),
+        DirectionalDetails::Directionless(_) => false,
+    };
+    started.then_some(imported_at_ms)
+}
+
+/// Whether a disappearing message's countdown had run out by `now_ms`, so it
+/// is already gone from the phone. Signal-Desktop leaves such a message out of
+/// an import, and so does this: Signal-Android's link backup leaves out only
+/// what had expired when it exported, so a message that expires in the minutes
+/// before the import still arrives. Only a start the backup recorded counts:
+/// one it doesn't record hasn't run on the primary. A message is due at its
+/// deadline, as the stores' own expiry has it.
+pub fn expired_before(item: &ChatItem, now_ms: u64) -> bool {
+    timer_secs(item.expires_in_ms)
+        .zip(recorded_start(item))
+        .is_some_and(|(secs, started_ms)| started_ms + u64::from(secs) * 1000 <= now_ms)
+}
+
 /// Converts a single backup `ChatItem` into zero or more rows to import.
 ///
 /// Returns the main message first, then one entry per reaction and one hidden
@@ -398,6 +477,7 @@ pub fn chat_item_to_contents(
     chats: &HashMap<u64, Thread>,
     group_ops: &mut HashMap<[u8; 32], GroupOperations>,
     our_aci: Aci,
+    imported_at_ms: u64,
 ) -> Vec<ImportedContent> {
     use backup::chat_update_message::Update;
 
@@ -406,7 +486,7 @@ pub fn chat_item_to_contents(
     };
     let timestamp = chat_item_sent_ms(item);
 
-    match item.item.as_ref() {
+    let mut rows = match item.item.as_ref() {
         Some(Item::StandardMessage(sm)) => {
             standard_message_to_contents(sm, item, &thread, recipients, our_aci, timestamp)
         }
@@ -435,6 +515,31 @@ pub fn chat_item_to_contents(
             None => vec![],
         },
         _ => vec![],
+    };
+    if let Some(started_ms) = disappearing_since(item, imported_at_ms) {
+        start_transcript_countdown(rows.first_mut(), started_ms);
+    }
+    rows
+}
+
+/// A message we sent is stored as a `Sent` transcript, which says when its
+/// disappearing countdown started, as it does live. The message's own row
+/// comes first in what [`chat_item_to_contents`] returns.
+fn start_transcript_countdown(row: Option<&mut ImportedContent>, started_ms: u64) {
+    if let Some(ImportedContent {
+        content:
+            Content {
+                body:
+                    ContentBody::SynchronizeMessage(SyncMessage {
+                        content: Some(SyncContent::Sent(sent)),
+                        ..
+                    }),
+                ..
+            },
+        ..
+    }) = row
+    {
+        sent.expiration_start_timestamp = Some(started_ms);
     }
 }
 
@@ -574,7 +679,8 @@ fn item_author(
 }
 
 /// Restored state for a backup message row that the wire `Content` cannot
-/// carry: read and viewed state and per-recipient send status. Arrival time is not among
+/// carry: read and viewed state, when a received message's disappearing
+/// countdown started, and per-recipient send status. Arrival time is not among
 /// them — it is stamped at save time from [`ImportedContent`], which also
 /// reaches the rows this hook cannot address: directionless updates, and
 /// reactions, whose row is keyed by their own timestamp rather than the item's.
@@ -586,6 +692,10 @@ pub struct BackupMessageState {
     pub read: Option<bool>,
     /// An incoming view-once the primary already opened.
     pub viewed: bool,
+    /// When an incoming disappearing message's countdown started, if it
+    /// has. An outgoing message's start rides on its `Sent` transcript, as
+    /// it does live.
+    pub expire_started_ms: Option<u64>,
     pub send_states: Vec<(String, BackupSendStatus, u64)>,
 }
 
@@ -607,6 +717,7 @@ fn chat_item_backup_state(
     item: &ChatItem,
     recipients: &HashMap<u64, RecipientInfo>,
     chats: &HashMap<u64, Thread>,
+    imported_at_ms: u64,
 ) -> Option<BackupMessageState> {
     let thread = chats.get(&item.chat_id).cloned()?;
     match item.directional_details.as_ref()? {
@@ -615,6 +726,7 @@ fn chat_item_backup_state(
             ts: chat_item_sent_ms(item),
             read: Some(inc.read),
             viewed: opened_view_once(item),
+            expire_started_ms: disappearing_since(item, imported_at_ms),
             send_states: Vec::new(),
         }),
         DirectionalDetails::Outgoing(out) => {
@@ -644,6 +756,7 @@ fn chat_item_backup_state(
                 ts: item.date_sent,
                 read: None,
                 viewed: false,
+                expire_started_ms: None,
                 send_states,
             })
         }
@@ -658,6 +771,7 @@ pub fn chat_item_backup_states(
     item: &ChatItem,
     recipients: &HashMap<u64, RecipientInfo>,
     chats: &HashMap<u64, Thread>,
+    imported_at_ms: u64,
 ) -> Vec<BackupMessageState> {
     let Some(thread) = chats.get(&item.chat_id) else {
         return vec![];
@@ -675,9 +789,10 @@ pub fn chat_item_backup_states(
                 ts: version.date_sent,
                 read: Some(true),
                 viewed: false,
+                expire_started_ms: None,
                 send_states: Vec::new(),
             });
-    chat_item_backup_state(item, recipients, chats)
+    chat_item_backup_state(item, recipients, chats, imported_at_ms)
         .into_iter()
         .chain(edit_rows_read)
         .collect()
@@ -915,11 +1030,10 @@ fn edit_rows(
                     metadata: imported_metadata(sender, ServiceId::Aci(our_aci), version.date_sent),
                     body: ContentBody::EditMessage(EditMessage {
                         target_sent_timestamp: Some(previous.date_sent),
-                        data_message: Some(standard_data_message(
-                            sm,
-                            recipients,
-                            version.date_sent,
-                        )),
+                        data_message: Some(DataMessage {
+                            expire_timer: timer_secs(item.expires_in_ms),
+                            ..standard_data_message(sm, recipients, version.date_sent)
+                        }),
                     }),
                 },
                 thread: thread.clone(),
@@ -1024,8 +1138,8 @@ fn message_sender(
 }
 
 /// Wrap a `DataMessage` into a sync (outgoing) or direct (incoming) envelope,
-/// then append per-reaction Contents. Returns `vec![]` when
-/// [`message_sender`] has no sender for the item.
+/// carrying the item's disappearing timer, then append per-reaction Contents.
+/// Returns `vec![]` when [`message_sender`] has no sender for the item.
 fn wrap_dm_with_reactions(
     dm: DataMessage,
     reactions: &[backup::Reaction],
@@ -1039,6 +1153,10 @@ fn wrap_dm_with_reactions(
         return vec![];
     };
 
+    let dm = DataMessage {
+        expire_timer: timer_secs(item.expires_in_ms),
+        ..dm
+    };
     let mut results = vec![ImportedContent {
         content: dm_content(dm, sender, thread, our_aci, timestamp),
         thread: thread.clone(),
@@ -1402,9 +1520,13 @@ pub fn recipient_to_contact(r: &backup::Recipient) -> Option<crate::model::conta
         name,
         verified: Default::default(),
         profile_key: c.profile_key.clone().unwrap_or_default(),
+        // The contact's Chat frame, read after its Recipient, replaces both
+        // (`restore_chat_timer`). A contact without a chat keeps the timer a
+        // chat starts with, at the version Signal-Desktop and Signal-Android
+        // start it at, so the contact's first timer change, version 2, is
+        // newer.
         expire_timer: 0,
-        // Matches the model's serde default (`default_expire_timer_version`).
-        expire_timer_version: 2,
+        expire_timer_version: 1,
         inbox_position: 0,
         avatar: None,
         pni,
@@ -2002,6 +2124,7 @@ mod tests {
             &all_chats(),
             &mut HashMap::new(),
             our_aci(),
+            IMPORTED_AT,
         )
     }
 
@@ -2277,20 +2400,24 @@ mod tests {
 
     /// The sender and inner `DataMessage` of the one row an update imports as,
     /// unwrapped from whichever envelope it was given.
+    fn row_message(row: &ImportedContent) -> Option<&DataMessage> {
+        match &row.content.body {
+            ContentBody::DataMessage(dm) => Some(dm),
+            ContentBody::EditMessage(edit) => edit.data_message.as_ref(),
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(sent)),
+                ..
+            }) => sent.message.as_ref(),
+            _ => None,
+        }
+    }
+
     fn imported_update(item: &ChatItem) -> (ServiceId, DataMessage) {
         let row = imported_row(item);
-        let sender = row.content.metadata.sender;
-        let dm = match row.content.body {
-            ContentBody::DataMessage(dm) => dm,
-            ContentBody::SynchronizeMessage(sync) => match sync.content {
-                Some(SyncContent::Sent(sent)) => {
-                    sent.message.expect("sent transcript carries the message")
-                }
-                other => panic!("expected a Sent transcript, got {other:?}"),
-            },
-            other => panic!("expected a DataMessage envelope, got {other:?}"),
-        };
-        (sender, dm)
+        let dm = row_message(&row)
+            .cloned()
+            .expect("a DataMessage or a Sent transcript");
+        (row.content.metadata.sender, dm)
     }
 
     fn imported_group_update(update: GroupUpdateKind) -> (ServiceId, DataMessage) {
@@ -2643,7 +2770,8 @@ mod tests {
         assert_eq!(target, Some(1700000000000), "the reaction");
 
         let state =
-            chat_item_backup_state(&item, &sender_recipients(), &sender_chats()).expect("state");
+            chat_item_backup_state(&item, &sender_recipients(), &sender_chats(), IMPORTED_AT)
+                .expect("state");
         assert_eq!(state.ts, 1700000000000, "the restored state");
         assert_eq!(pin_of(&item).expect("pin").ts, 1700000000000, "the pin");
 
@@ -2727,7 +2855,8 @@ mod tests {
         {
             incoming.read = false;
         }
-        let states = chat_item_backup_states(&item, &sender_recipients(), &sender_chats());
+        let states =
+            chat_item_backup_states(&item, &sender_recipients(), &sender_chats(), IMPORTED_AT);
         assert_eq!(
             states
                 .iter()
@@ -2746,7 +2875,12 @@ mod tests {
     fn an_outgoing_delivery_state_sits_on_the_latest_version() {
         let mut outgoing = edited_twice_item();
         outgoing.directional_details = Some(DirectionalDetails::Outgoing(Default::default()));
-        let states = chat_item_backup_states(&outgoing, &sender_recipients(), &sender_chats());
+        let states = chat_item_backup_states(
+            &outgoing,
+            &sender_recipients(),
+            &sender_chats(),
+            IMPORTED_AT,
+        );
         assert_eq!(
             states.iter().map(|state| state.ts).collect::<Vec<_>>(),
             vec![1700007200000],
@@ -3020,7 +3154,8 @@ mod tests {
     #[test]
     fn an_opened_view_once_is_restored_viewed_and_an_unopened_one_is_not() {
         let viewed = |item: &ChatItem| {
-            let states = chat_item_backup_states(item, &sender_recipients(), &sender_chats());
+            let states =
+                chat_item_backup_states(item, &sender_recipients(), &sender_chats(), IMPORTED_AT);
             let [state] = states.as_slice() else {
                 panic!("expected one state, got {}", states.len());
             };
@@ -3093,5 +3228,210 @@ mod tests {
         assert!(account_profile(&backup::AccountData::default())
             .name
             .is_none());
+    }
+
+    const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+    const IMPORTED_AT: u64 = 1800000000000;
+
+    fn text_item() -> ChatItem {
+        ChatItem {
+            item: Some(text_message("hello")),
+            ..incoming_item()
+        }
+    }
+
+    fn disappearing(item: ChatItem, started_ms: Option<u64>) -> ChatItem {
+        ChatItem {
+            expires_in_ms: Some(WEEK_MS),
+            expire_start_date: started_ms,
+            ..item
+        }
+    }
+
+    fn sent_by_us(item: ChatItem) -> ChatItem {
+        ChatItem {
+            directional_details: Some(DirectionalDetails::Outgoing(Default::default())),
+            ..item
+        }
+    }
+
+    fn unread(mut item: ChatItem) -> ChatItem {
+        if let Some(DirectionalDetails::Incoming(incoming)) = item.directional_details.as_mut() {
+            incoming.read = false;
+        }
+        item
+    }
+
+    fn row_timer(row: &ImportedContent) -> Option<u32> {
+        row_message(row)?.expire_timer
+    }
+
+    fn transcript_start(row: &ImportedContent) -> Option<u64> {
+        match &row.content.body {
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(sent)),
+                ..
+            }) => sent.expiration_start_timestamp,
+            other => panic!("expected a Sent transcript, got {other:?}"),
+        }
+    }
+
+    fn received_start(item: &ChatItem) -> Option<u64> {
+        chat_item_backup_states(item, &sender_recipients(), &sender_chats(), IMPORTED_AT)[0]
+            .expire_started_ms
+    }
+
+    #[test]
+    fn a_disappearing_message_and_its_edits_carry_its_timer_and_its_reactions_do_not() {
+        let mut item = disappearing(edited_item(), Some(1700000005000));
+        if let Some(Item::StandardMessage(sm)) = item.item.as_mut() {
+            sm.reactions = vec![backup::Reaction {
+                emoji: "👍".to_string(),
+                author_id: 1,
+                sent_timestamp: 1700000009000,
+                ..Default::default()
+            }];
+        }
+        assert_eq!(
+            imported(&item).iter().map(row_timer).collect::<Vec<_>>(),
+            vec![Some(604_800), None, Some(604_800)],
+            "the message, its reaction, then its edit"
+        );
+    }
+
+    #[test]
+    fn the_countdown_starts_where_the_primary_started_it() {
+        let started = Some(1700000005000);
+        assert_eq!(received_start(&disappearing(text_item(), started)), started);
+        assert_eq!(
+            received_start(&unread(disappearing(text_item(), started))),
+            started,
+            "a start the primary recorded counts even on a message it shows unread"
+        );
+        let ours = imported(&sent_by_us(disappearing(text_item(), started)));
+        assert_eq!(transcript_start(&ours[0]), started);
+    }
+
+    fn sent_to_one(item: ChatItem, status: backup::send_status::DeliveryStatus) -> ChatItem {
+        ChatItem {
+            directional_details: Some(DirectionalDetails::Outgoing(
+                backup::chat_item::OutgoingMessageDetails {
+                    send_status: vec![backup::SendStatus {
+                        recipient_id: 1,
+                        delivery_status: Some(status),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )),
+            ..item
+        }
+    }
+
+    #[test]
+    fn without_a_recorded_start_a_started_countdown_starts_at_the_import() {
+        use backup::send_status::DeliveryStatus;
+
+        assert_eq!(
+            received_start(&disappearing(text_item(), Some(0))),
+            Some(IMPORTED_AT),
+            "a read message counts from the import, not from its arrival"
+        );
+        assert_eq!(
+            received_start(&unread(disappearing(text_item(), None))),
+            None,
+            "an unread message starts when it is read here"
+        );
+        let delivered = sent_to_one(
+            disappearing(text_item(), None),
+            DeliveryStatus::Delivered(Default::default()),
+        );
+        assert_eq!(
+            transcript_start(&imported(&delivered)[0]),
+            Some(IMPORTED_AT)
+        );
+        for unsent in [
+            DeliveryStatus::Pending(Default::default()),
+            DeliveryStatus::Failed(Default::default()),
+        ] {
+            let ours = imported(&sent_to_one(disappearing(text_item(), None), unsent));
+            assert_eq!(
+                transcript_start(&ours[0]),
+                None,
+                "a message that never reached everyone has not started"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_that_never_disappears_has_no_countdown() {
+        let ours = imported(&sent_by_us(ChatItem {
+            expire_start_date: Some(1700000005000),
+            ..text_item()
+        }));
+        assert_eq!(row_timer(&ours[0]), None);
+        assert_eq!(transcript_start(&ours[0]), None);
+        assert_eq!(received_start(&text_item()), None);
+        let under_a_second = ChatItem {
+            expires_in_ms: Some(999),
+            ..text_item()
+        };
+        assert_eq!(row_timer(&imported(&under_a_second)[0]), None);
+        assert_eq!(received_start(&under_a_second), None);
+    }
+
+    #[test]
+    fn a_message_whose_countdown_ran_out_before_the_import_has_expired() {
+        let item = disappearing(text_item(), Some(1700000005000));
+        let due = 1700000005000 + WEEK_MS;
+        assert!(!expired_before(&item, due - 1));
+        assert!(expired_before(&item, due));
+        for unrecorded in [
+            disappearing(text_item(), None),
+            sent_by_us(disappearing(text_item(), None)),
+        ] {
+            assert!(
+                !expired_before(&unrecorded, u64::MAX),
+                "a start the backup didn't record hasn't run on the primary"
+            );
+        }
+        assert!(
+            !expired_before(&text_item(), u64::MAX),
+            "a message without a timer never expires"
+        );
+    }
+
+    #[test]
+    fn a_backed_up_chat_gives_its_contact_the_chat_timer_and_version() {
+        let mut contact = recipient_to_contact(&contact_recipient()).expect("contact");
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (0, 1),
+            "a contact starts where a chat does, so its first timer change is newer"
+        );
+        assert!(
+            !restore_chat_timer(&mut contact, &backup::Chat::default()),
+            "a chat without a timer leaves a new contact as it was"
+        );
+        assert!(restore_chat_timer(
+            &mut contact,
+            &backup::Chat {
+                expiration_timer_ms: Some(WEEK_MS),
+                expire_timer_version: 1,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (604_800, 1),
+            "a chat still at its first version keeps its timer"
+        );
+        assert!(restore_chat_timer(&mut contact, &backup::Chat::default()));
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (0, 1),
+            "no timer, and a version the backup left out counts as 1"
+        );
     }
 }
