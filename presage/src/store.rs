@@ -430,7 +430,9 @@ pub trait ContentsStore: Send + Sync {
     /// backup `ChatItem` (the wire `Content` produced by the converter can't
     /// carry either). `read` is `Some` for incoming (was it read on the primary
     /// device), `None` for outgoing. `viewed` is set for an incoming view-once
-    /// the primary already opened. `send_states` is the per-recipient
+    /// the primary already opened. `expire_started_ms` is when an incoming
+    /// disappearing message's countdown started on the primary, if it has; the
+    /// store counts the row down from then. `send_states` is the per-recipient
     /// `(recipient_service_id, status, updated_at_ms)` for outgoing (empty for
     /// incoming). Arrival time is not restored here — it is stamped as the row
     /// is written, by [`Self::save_message_received_at`]. Called once per
@@ -442,6 +444,7 @@ pub trait ContentsStore: Send + Sync {
         _ts: u64,
         _read: Option<bool>,
         _viewed: bool,
+        _expire_started_ms: Option<u64>,
         _send_states: &[(String, BackupSendStatus, u64)],
     ) -> impl Future<Output = Result<(), Self::ContentsStoreError>> + Send {
         async { Ok(()) }

@@ -3545,6 +3545,7 @@ impl<S: Store> Manager<S, Registered> {
                     state.ts,
                     state.read,
                     state.viewed,
+                    state.expire_started_ms,
                     &state.send_states,
                 )
                 .await
