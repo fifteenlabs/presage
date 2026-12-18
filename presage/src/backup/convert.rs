@@ -30,7 +30,7 @@ use super::ChatItem;
 use crate::model::groups::{
     default_access_required, AccessControl, Group, Member, PendingMember, RequestingMember,
 };
-use crate::store::{BackupSendStatus, Thread};
+use crate::store::{BackupPollVote, BackupSendStatus, Thread};
 
 /// Resolved identity of a backup recipient — either a contact's ACI or a group's master key.
 pub struct RecipientInfo {
@@ -496,6 +496,9 @@ pub fn chat_item_to_contents(
         Some(Item::ViewOnceMessage(vo)) => {
             view_once_message_to_contents(vo, item, &thread, recipients, our_aci, timestamp)
         }
+        Some(Item::Poll(poll)) => {
+            poll_to_contents(poll, item, &thread, recipients, our_aci, timestamp)
+        }
         Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => {
             deleted_message_to_contents(item, &thread, recipients, our_aci, timestamp)
         }
@@ -841,7 +844,12 @@ pub fn chat_item_pin(
     let pin = item.pin_details.as_ref()?;
     if !matches!(
         item.item,
-        Some(Item::StandardMessage(_) | Item::StickerMessage(_) | Item::ViewOnceMessage(_))
+        Some(
+            Item::StandardMessage(_)
+                | Item::StickerMessage(_)
+                | Item::ViewOnceMessage(_)
+                | Item::Poll(_)
+        )
     ) {
         return None;
     }
@@ -855,6 +863,60 @@ pub fn chat_item_pin(
             Some(PinExpiry::PinExpiresAtTimestamp(at)) => Some(at),
             Some(PinExpiry::PinNeverExpires(_)) | None => None,
         },
+    })
+}
+
+/// The votes and the end of a poll, addressed like the row the importer
+/// stored for it.
+pub struct BackupPoll {
+    pub thread: Thread,
+    /// The poll's sent timestamp.
+    pub ts: u64,
+    /// The poll's author — the stored row's sender.
+    pub author: ServiceId,
+    pub votes: Vec<BackupPollVote>,
+    /// `None` while the poll is open. A backup records no end time, so an
+    /// ended poll ends at its own send time, as Signal-Desktop's import has it.
+    pub ended_at_ms: Option<u64>,
+}
+
+/// Extract the votes and the end of a backup `Poll`. The backup lists votes
+/// per option, while a live client keeps one vote per voter carrying every
+/// option they chose, so votes are grouped by voter, in option order, as
+/// Signal-Desktop's import groups them. A voter the backup cannot resolve is
+/// left out.
+pub fn chat_item_poll(
+    item: &ChatItem,
+    recipients: &HashMap<u64, RecipientInfo>,
+    chats: &HashMap<u64, Thread>,
+    our_aci: Aci,
+) -> Option<BackupPoll> {
+    let Some(Item::Poll(poll)) = item.item.as_ref() else {
+        return None;
+    };
+    let (thread, ts, author) = stored_row_address(item, recipients, chats, our_aci)?;
+    let mut votes: Vec<BackupPollVote> = Vec::new();
+    for (index, option) in poll.options.iter().enumerate() {
+        for vote in &option.votes {
+            let Some(voter) = recipients.get(&vote.voter_id).and_then(|r| r.service_id) else {
+                continue;
+            };
+            match votes.iter_mut().find(|v| v.voter == voter) {
+                Some(theirs) => theirs.option_indexes.push(index as u32),
+                None => votes.push(BackupPollVote {
+                    voter,
+                    option_indexes: vec![index as u32],
+                    vote_count: vote.vote_count,
+                }),
+            }
+        }
+    }
+    Some(BackupPoll {
+        thread,
+        ts,
+        author,
+        votes,
+        ended_at_ms: poll.has_ended.then_some(ts),
     })
 }
 
@@ -1061,6 +1123,38 @@ fn sticker_message_to_contents(
     wrap_dm_with_reactions(
         dm,
         &sm.reactions,
+        item,
+        thread,
+        recipients,
+        our_aci,
+        timestamp,
+    )
+}
+
+/// Build the `PollCreate` a live client would have received for a backup
+/// `Poll`, then hand off to the shared envelope/reactions wrapper. The poll's
+/// votes and end have no place on the wire message; [`chat_item_poll`]
+/// carries them to the store.
+fn poll_to_contents(
+    poll: &backup::Poll,
+    item: &ChatItem,
+    thread: &Thread,
+    recipients: &HashMap<u64, RecipientInfo>,
+    our_aci: Aci,
+    timestamp: u64,
+) -> Vec<ImportedContent> {
+    let dm = DataMessage {
+        poll_create: Some(data_message::PollCreate {
+            question: Some(poll.question.clone()),
+            allow_multiple: Some(poll.allow_multiple),
+            options: poll.options.iter().map(|o| o.option.clone()).collect(),
+        }),
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+    wrap_dm_with_reactions(
+        dm,
+        &poll.reactions,
         item,
         thread,
         recipients,
@@ -2952,11 +3046,133 @@ mod tests {
         unresolved.author_id = 99;
         assert!(pin_of(&unresolved).is_none(), "author unresolvable");
 
-        let mut poll = pinned(incoming_item(), None);
-        poll.item = Some(Item::Poll(Default::default()));
+        let mut payment = pinned(incoming_item(), None);
+        payment.item = Some(Item::PaymentNotification(Default::default()));
         assert!(
-            pin_of(&poll).is_none(),
+            pin_of(&payment).is_none(),
             "kind the importer stores no row for"
+        );
+    }
+
+    #[test]
+    fn a_pinned_poll_keeps_its_pin() {
+        let poll = pinned(poll_item(vec![], false), None);
+        let pin = pin_of(&poll).expect("a poll is stored, so its pin is kept");
+        assert_eq!(pin.ts, poll.date_sent);
+    }
+
+    fn poll_item(options: Vec<backup::poll::PollOption>, has_ended: bool) -> ChatItem {
+        let mut item = incoming_item();
+        item.item = Some(Item::Poll(backup::Poll {
+            question: "Lunch?".to_string(),
+            allow_multiple: true,
+            options,
+            has_ended,
+            reactions: vec![backup::Reaction {
+                emoji: "❤️".to_string(),
+                author_id: 1,
+                sent_timestamp: 1700000500000,
+                sort_order: 0,
+            }],
+        }));
+        item
+    }
+
+    fn poll_option(option: &str, votes: &[(u64, u32)]) -> backup::poll::PollOption {
+        backup::poll::PollOption {
+            option: option.to_string(),
+            votes: votes
+                .iter()
+                .map(
+                    |&(voter_id, vote_count)| backup::poll::poll_option::PollVote {
+                        voter_id,
+                        vote_count,
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_backup_poll_imports_as_the_poll_a_live_client_receives() {
+        let item = poll_item(
+            vec![poll_option("pizza", &[(1, 1)]), poll_option("sushi", &[])],
+            false,
+        );
+        let rows = imported(&item);
+        let ContentBody::DataMessage(dm) = &rows[0].content.body else {
+            panic!("an incoming poll is a data message");
+        };
+        assert_eq!(
+            dm.poll_create,
+            Some(data_message::PollCreate {
+                question: Some("Lunch?".to_string()),
+                allow_multiple: Some(true),
+                options: vec!["pizza".to_string(), "sushi".to_string()],
+            })
+        );
+        assert_eq!(rows.len(), 2, "the poll and its reaction, but no vote rows");
+        let ContentBody::DataMessage(reaction) = &rows[1].content.body else {
+            panic!("an incoming reaction is a data message");
+        };
+        assert_eq!(
+            reaction
+                .reaction
+                .as_ref()
+                .and_then(|r| r.target_sent_timestamp),
+            Some(item.date_sent)
+        );
+    }
+
+    #[test]
+    fn a_backup_polls_votes_go_to_one_vote_per_voter_and_its_end_to_its_send_time() {
+        let voter = ServiceId::Aci(Aci::from(Uuid::from_bytes([5u8; 16])));
+        let mut recipients = sender_recipients();
+        recipients.insert(
+            2,
+            RecipientInfo {
+                service_id: Some(voter),
+                group_master_key: None,
+            },
+        );
+        let author = recipients[&1].service_id.expect("the author resolves");
+        let item = poll_item(
+            vec![
+                poll_option("pizza", &[(1, 3), (2, 1)]),
+                poll_option("sushi", &[(1, 3), (99, 1)]),
+                poll_option("tacos", &[]),
+            ],
+            true,
+        );
+
+        let poll = chat_item_poll(&item, &recipients, &sender_chats(), our_aci()).expect("a poll");
+        assert_eq!(poll.thread, sender_thread());
+        assert_eq!(poll.ts, item.date_sent);
+        assert_eq!(poll.author, author);
+        assert_eq!(
+            poll.votes,
+            vec![
+                BackupPollVote {
+                    voter: author,
+                    option_indexes: vec![0, 1],
+                    vote_count: 3,
+                },
+                BackupPollVote {
+                    voter,
+                    option_indexes: vec![0],
+                    vote_count: 1,
+                },
+            ],
+            "voter 99 cannot be resolved, so their vote is left out"
+        );
+        assert_eq!(poll.ended_at_ms, Some(item.date_sent));
+
+        let open = poll_item(vec![poll_option("pizza", &[])], false);
+        let open = chat_item_poll(&open, &recipients, &sender_chats(), our_aci()).expect("a poll");
+        assert_eq!(open.ended_at_ms, None);
+        assert!(
+            chat_item_poll(&incoming_item(), &recipients, &sender_chats(), our_aci()).is_none(),
+            "not a poll"
         );
     }
 
