@@ -1890,7 +1890,7 @@ impl<S: Store> Manager<S, Registered> {
             message
                 .profile_key
                 .get_or_insert(self.state.profile_key().get_bytes().to_vec());
-            message.required_protocol_version = Some(0);
+            message.required_protocol_version.get_or_insert(0);
         }
 
         let full_body = self
