@@ -324,6 +324,15 @@ pub enum BackupSendStatus {
     Viewed,
 }
 
+/// One voter's choice on a poll restored from a backup: every option they
+/// chose and how many times they had voted, as a live `PollVote` carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupPollVote {
+    pub voter: ServiceId,
+    pub option_indexes: Vec<u32>,
+    pub vote_count: u32,
+}
+
 /// Stores messages, contacts, groups and profiles
 pub trait ContentsStore: Send + Sync {
     type ContentsStoreError: StoreError;
@@ -461,6 +470,21 @@ pub trait ContentsStore: Send + Sync {
         _author: &ServiceId,
         _pinned_at_ms: u64,
         _expires_at_ms: Option<u64>,
+    ) -> impl Future<Output = Result<(), Self::ContentsStoreError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Restore the votes and the end of a poll decoded from a backup `Poll`,
+    /// on the row addressed by `thread`, `ts` and `author`. `ended_at_ms` is
+    /// `None` for a poll still open. Default no-op, like
+    /// [`Self::restore_backup_message_state`].
+    fn restore_backup_poll(
+        &self,
+        _thread: &Thread,
+        _ts: u64,
+        _author: &ServiceId,
+        _votes: &[BackupPollVote],
+        _ended_at_ms: Option<u64>,
     ) -> impl Future<Output = Result<(), Self::ContentsStoreError>> + Send {
         async { Ok(()) }
     }

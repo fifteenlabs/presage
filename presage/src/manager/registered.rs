@@ -3618,6 +3618,22 @@ impl<S: Store> Manager<S, Registered> {
                 warn!(%e, "backup import: failed to restore pin");
             }
         }
+        // Restore a poll's votes and end.
+        if let Some(poll) = convert::chat_item_poll(&item, recipients, chats, aci) {
+            if let Err(e) = self
+                .store
+                .restore_backup_poll(
+                    &poll.thread,
+                    poll.ts,
+                    &poll.author,
+                    &poll.votes,
+                    poll.ended_at_ms,
+                )
+                .await
+            {
+                warn!(%e, "backup import: failed to restore a poll's votes and end");
+            }
+        }
         if let Some(deletion) = convert::chat_item_deletion(&item, recipients, chats, aci) {
             if let Err(e) = self
                 .store
