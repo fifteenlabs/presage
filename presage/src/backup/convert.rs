@@ -875,8 +875,9 @@ pub struct BackupPoll {
     /// The poll's author — the stored row's sender.
     pub author: ServiceId,
     pub votes: Vec<BackupPollVote>,
-    /// `None` while the poll is open. A backup records no end time, so an
-    /// ended poll ends at its own send time, as Signal-Desktop's import has it.
+    /// `None` while the poll is open. A backup poll records only that it
+    /// ended, so an ended poll ends at its own send time, as Signal-Desktop's
+    /// import has it.
     pub ended_at_ms: Option<u64>,
 }
 
@@ -896,16 +897,16 @@ pub fn chat_item_poll(
     };
     let (thread, ts, author) = stored_row_address(item, recipients, chats, our_aci)?;
     let mut votes: Vec<BackupPollVote> = Vec::new();
-    for (index, option) in poll.options.iter().enumerate() {
+    for (index, option) in (0u32..).zip(&poll.options) {
         for vote in &option.votes {
             let Some(voter) = recipients.get(&vote.voter_id).and_then(|r| r.service_id) else {
                 continue;
             };
             match votes.iter_mut().find(|v| v.voter == voter) {
-                Some(theirs) => theirs.option_indexes.push(index as u32),
+                Some(theirs) => theirs.option_indexes.push(index),
                 None => votes.push(BackupPollVote {
                     voter,
-                    option_indexes: vec![index as u32],
+                    option_indexes: vec![index],
                     vote_count: vote.vote_count,
                 }),
             }
@@ -3100,9 +3101,7 @@ mod tests {
             false,
         );
         let rows = imported(&item);
-        let ContentBody::DataMessage(dm) = &rows[0].content.body else {
-            panic!("an incoming poll is a data message");
-        };
+        let dm = row_message(&rows[0]).expect("the poll");
         assert_eq!(
             dm.poll_create,
             Some(data_message::PollCreate {
@@ -3112,9 +3111,7 @@ mod tests {
             })
         );
         assert_eq!(rows.len(), 2, "the poll and its reaction, but no vote rows");
-        let ContentBody::DataMessage(reaction) = &rows[1].content.body else {
-            panic!("an incoming reaction is a data message");
-        };
+        let reaction = row_message(&rows[1]).expect("its reaction");
         assert_eq!(
             reaction
                 .reaction

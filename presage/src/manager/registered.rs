@@ -3618,8 +3618,7 @@ impl<S: Store> Manager<S, Registered> {
                 warn!(%e, "backup import: failed to restore pin");
             }
         }
-        // Restore a poll's votes and end, which a live client learns from
-        // messages of their own and a backup folds into the poll.
+        // Restore a poll's votes and end.
         if let Some(poll) = convert::chat_item_poll(&item, recipients, chats, aci) {
             if let Err(e) = self
                 .store

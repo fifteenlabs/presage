@@ -475,10 +475,8 @@ pub trait ContentsStore: Send + Sync {
     }
 
     /// Restore the votes and the end of a poll decoded from a backup `Poll`,
-    /// on the row addressed by `thread`, `ts` and `author`, which holds the
-    /// poll itself. A live client learns votes and the end from messages of
-    /// their own; a backup folds them into the poll. `ended_at_ms` is `None`
-    /// for a poll still open. Default no-op, like
+    /// on the row addressed by `thread`, `ts` and `author`. `ended_at_ms` is
+    /// `None` for a poll still open. Default no-op, like
     /// [`Self::restore_backup_message_state`].
     fn restore_backup_poll(
         &self,
