@@ -90,7 +90,7 @@ use super::storage::{
 };
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
 use crate::{
-    model::groups::{Group, GroupMembersUpdate, GroupUpdate},
+    model::groups::{Group, GroupAvatarEdit, GroupMembersUpdate, GroupUpdate},
     AvatarBytes, Error, Manager,
 };
 
@@ -595,12 +595,15 @@ impl<S: Store> Manager<S, Registered> {
     /// creation, matching Signal-Desktop.
     ///
     /// Unlike Desktop, the disappearing-messages timer goes into the create proto rather
-    /// than a follow-up group change, so creation stays a single operation.
+    /// than a follow-up group change, so creation stays a single operation. The photo
+    /// goes in the same way, as Desktop's does: uploaded first, then named by the group
+    /// at revision 0. It is the same encoding [`GroupAvatarEdit::Set`] takes.
     pub async fn create_group(
         &mut self,
         title: &str,
         description: Option<&str>,
         expire_timer: Option<Timer>,
+        avatar: Option<&AvatarBytes>,
         members: &[ServiceId],
     ) -> Result<GroupMasterKeyBytes, Error<S::Error>> {
         // See `upsert_group`: a `ThreadRng` temporary across the awaits below would make
@@ -628,6 +631,18 @@ impl<S: Store> Manager<S, Registered> {
             .service_configuration()
             .zkgroup_server_public_params;
 
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        // Nothing on the server ties the upload to the group until the create
+        // names it, so a create that fails leaves only an orphaned blob.
+        let avatar_path = match avatar {
+            Some(bytes) => {
+                groups_manager
+                    .upload_avatar(&mut csprng, &master_key_bytes, bytes)
+                    .await?
+            }
+            None => String::new(),
+        };
+
         let encrypted_group = GroupOperations::new(group_secret_params)
             .encrypt_group_with_credentials(
                 title,
@@ -637,12 +652,10 @@ impl<S: Store> Manager<S, Registered> {
                 &self_credential,
                 &candidates,
                 &server_public_params,
-                // Avatars are not supported yet: there is no group-avatar upload endpoint.
-                String::new(),
+                avatar_path.clone(),
                 &mut csprng,
             )?;
 
-        let mut groups_manager = Box::pin(self.groups_manager()).await?;
         let response = groups_manager
             .create_group(&mut csprng, &master_key_bytes, encrypted_group)
             .await?;
@@ -656,6 +669,10 @@ impl<S: Store> Manager<S, Registered> {
             None => fetch_group(&mut groups_manager, &mut csprng, &master_key_bytes).await?,
         };
         self.store.save_group(master_key_bytes, group).await?;
+        if let Some(bytes) = avatar {
+            self.cache_uploaded_group_avatar(&master_key_bytes, bytes, &avatar_path)
+                .await;
+        }
 
         // Our own linked devices learn about the group from the storage manifest, not from
         // the fan-out below, which excludes self. Non-fatal for the same reason as the
@@ -708,6 +725,9 @@ impl<S: Store> Manager<S, Registered> {
     /// after which the conflict is returned. The group is then read back and saved, as
     /// `create_group` does, so the local copy is canonically the server's.
     ///
+    /// A new photo is uploaded before the change and cached under its path once the
+    /// change lands, so `retrieve_group_avatar` serves it without downloading it back.
+    ///
     /// The members are NOT notified here, for the reason `create_group` gives. The
     /// returned context carries the change as the server signed it: send it to the
     /// group in a `DataMessage` whose only payload is `group_v2`, and every member
@@ -726,18 +746,70 @@ impl<S: Store> Manager<S, Registered> {
             .member_label_access
             .map(|access| local.members_losing_labels(access))
             .unwrap_or_default();
+        // Uploaded once, outside the retries: where the photo lives does not
+        // depend on the revision the change is rebuilt against.
+        let avatar_path = match &update.avatar {
+            None => None,
+            Some(GroupAvatarEdit::Remove) => Some(String::new()),
+            Some(GroupAvatarEdit::Set(bytes)) => {
+                Some(self.upload_group_avatar(master_key_bytes, bytes).await?)
+            }
+        };
         let context = self
             .apply_group_change(
                 master_key_bytes,
                 local.revision,
                 |operations, version, rng| {
-                    group_update_actions(operations, &clearing, &update, version, rng)
+                    group_update_actions(
+                        operations,
+                        &clearing,
+                        &update,
+                        avatar_path.as_deref(),
+                        version,
+                        rng,
+                    )
                 },
             )
             .await?;
+        if let (Some(GroupAvatarEdit::Set(bytes)), Some(path)) = (&update.avatar, &avatar_path) {
+            self.cache_uploaded_group_avatar(master_key_bytes, bytes, path)
+                .await;
+        }
         self.save_group_from_server(master_key_bytes, &local)
             .await?;
         Ok(context)
+    }
+
+    /// Encrypt and upload a group photo, returning the CDN path a change or a new
+    /// group points at.
+    async fn upload_group_avatar(
+        &mut self,
+        master_key_bytes: &GroupMasterKeyBytes,
+        avatar: &[u8],
+    ) -> Result<String, Error<S::Error>> {
+        let mut csprng = StdRng::from_os_rng();
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        Ok(groups_manager
+            .upload_avatar(&mut csprng, master_key_bytes, avatar)
+            .await?)
+    }
+
+    /// Keep the photo just uploaded under its path, as `retrieve_group_avatar` would
+    /// after downloading it, so our own copy shows without fetching it back. The
+    /// change has landed by now: a failure here costs a download, not the change.
+    async fn cache_uploaded_group_avatar(
+        &self,
+        master_key_bytes: &GroupMasterKeyBytes,
+        avatar: &AvatarBytes,
+        path: &str,
+    ) {
+        if let Err(e) = self
+            .store
+            .save_group_avatar(*master_key_bytes, avatar, path)
+            .await
+        {
+            warn!(%e, "group photo uploaded but caching it locally failed");
+        }
     }
 
     /// Add, remove, promote and demote members in one revision.
@@ -3848,10 +3920,13 @@ async fn fetch_group<E: std::error::Error>(
     Ok(decrypt_group(master_key_bytes, encrypted)?)
 }
 
+/// `avatar_path` stands for `update.avatar`, already uploaded: the CDN path of the
+/// new photo, or empty to remove it.
 fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
     operations: &GroupOperations,
     clearing_labels: &[Aci],
     update: &GroupUpdate,
+    avatar_path: Option<&str>,
     version: u32,
     rng: &mut R,
 ) -> Result<group_change::Actions, Error<E>> {
@@ -3865,6 +3940,7 @@ fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
             .description
             .as_deref()
             .map(|description| operations.build_modify_description_action(description, rng)),
+        modify_avatar: avatar_path.map(|path| operations.build_modify_avatar_action(path.into())),
         modify_disappearing_message_timer: update.expire_timer_seconds.map(|duration| {
             operations.build_modify_disappearing_messages_timer_action(&Timer { duration }, rng)
         }),
@@ -5019,10 +5095,20 @@ mod tests {
         update: &GroupUpdate,
         version: u32,
     ) -> group_change::Actions {
+        update_actions_with_avatar(clearing_labels, update, None, version)
+    }
+
+    fn update_actions_with_avatar(
+        clearing_labels: &[Aci],
+        update: &GroupUpdate,
+        avatar_path: Option<&str>,
+        version: u32,
+    ) -> group_change::Actions {
         group_update_actions::<_, io::Error>(
             &operations(),
             clearing_labels,
             update,
+            avatar_path,
             version,
             &mut StdRng::from_os_rng(),
         )
@@ -5125,6 +5211,7 @@ mod tests {
         assert!(actions.group_id.is_empty());
         assert!(actions.modify_title.is_some());
         assert!(actions.modify_description.is_none());
+        assert!(actions.modify_avatar.is_none());
         assert!(actions.modify_disappearing_message_timer.is_some());
         assert!(actions.modify_attributes_access.is_none());
         assert!(actions.modify_announcements_only.is_none());
@@ -5133,6 +5220,34 @@ mod tests {
             actions.modify_member_access.map(|a| a.members_access),
             Some(i32::from(AccessRequired::Administrator))
         );
+    }
+
+    #[test]
+    fn a_new_group_photo_is_named_by_its_uploaded_path() {
+        let update = GroupUpdate {
+            avatar: Some(GroupAvatarEdit::Set(vec![0xff, 0xd8, 0xff])),
+            ..Default::default()
+        };
+
+        let actions = update_actions_with_avatar(&[], &update, Some("groups/abc/def"), 4);
+
+        assert_eq!(
+            actions.modify_avatar.map(|a| a.avatar).as_deref(),
+            Some("groups/abc/def")
+        );
+        assert!(actions.modify_title.is_none());
+    }
+
+    #[test]
+    fn a_removed_group_photo_is_an_empty_path() {
+        let update = GroupUpdate {
+            avatar: Some(GroupAvatarEdit::Remove),
+            ..Default::default()
+        };
+
+        let actions = update_actions_with_avatar(&[], &update, Some(""), 4);
+
+        assert_eq!(actions.modify_avatar.map(|a| a.avatar).as_deref(), Some(""));
     }
 
     #[test]
