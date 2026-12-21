@@ -746,17 +746,21 @@ impl<S: Store> Manager<S, Registered> {
             .member_label_access
             .map(|access| local.members_losing_labels(access))
             .unwrap_or_default();
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
         // Uploaded once, outside the retries: where the photo lives does not
         // depend on the revision the change is rebuilt against.
         let avatar_path = match &update.avatar {
             None => None,
             Some(GroupAvatarEdit::Remove) => Some(String::new()),
-            Some(GroupAvatarEdit::Set(bytes)) => {
-                Some(self.upload_group_avatar(master_key_bytes, bytes).await?)
-            }
+            Some(GroupAvatarEdit::Set(bytes)) => Some(
+                groups_manager
+                    .upload_avatar(&mut StdRng::from_os_rng(), master_key_bytes, bytes)
+                    .await?,
+            ),
         };
         let context = self
             .apply_group_change(
+                &mut groups_manager,
                 master_key_bytes,
                 local.revision,
                 |operations, version, rng| {
@@ -775,23 +779,9 @@ impl<S: Store> Manager<S, Registered> {
             self.cache_uploaded_group_avatar(master_key_bytes, bytes, path)
                 .await;
         }
-        self.save_group_from_server(master_key_bytes, &local)
+        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
             .await?;
         Ok(context)
-    }
-
-    /// Encrypt and upload a group photo, returning the CDN path a change or a new
-    /// group points at.
-    async fn upload_group_avatar(
-        &mut self,
-        master_key_bytes: &GroupMasterKeyBytes,
-        avatar: &[u8],
-    ) -> Result<String, Error<S::Error>> {
-        let mut csprng = StdRng::from_os_rng();
-        let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        Ok(groups_manager
-            .upload_avatar(&mut csprng, master_key_bytes, avatar)
-            .await?)
     }
 
     /// Keep the photo just uploaded under its path, as `retrieve_group_avatar` would
@@ -845,8 +835,10 @@ impl<S: Store> Manager<S, Registered> {
             .service_configuration()
             .zkgroup_server_public_params;
 
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
         let context = self
             .apply_group_change(
+                &mut groups_manager,
                 master_key_bytes,
                 local.revision,
                 |operations, version, _| {
@@ -861,7 +853,7 @@ impl<S: Store> Manager<S, Registered> {
                 },
             )
             .await?;
-        self.save_group_from_server(master_key_bytes, &local)
+        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
             .await?;
         Ok(context)
     }
@@ -892,8 +884,10 @@ impl<S: Store> Manager<S, Registered> {
             return Err(Error::LastAdminMustPromote);
         }
 
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
         let context = self
             .apply_group_change(
+                &mut groups_manager,
                 master_key_bytes,
                 local.revision,
                 |operations, version, _| {
@@ -928,12 +922,12 @@ impl<S: Store> Manager<S, Registered> {
     /// device knows — the canonical state after a change, as `create_group` does.
     async fn save_group_from_server(
         &mut self,
+        groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
         local: &Group,
     ) -> Result<(), Error<S::Error>> {
         let mut csprng = StdRng::from_os_rng();
-        let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let server = fetch_group(&mut groups_manager, &mut csprng, master_key_bytes).await?;
+        let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
         self.store
             .save_group(*master_key_bytes, Group::from_server(server, Some(local)))
             .await?;
@@ -943,8 +937,12 @@ impl<S: Store> Manager<S, Registered> {
     /// Build a change against the stored revision, PATCH it, and rebuild it against
     /// the server's copy when another client got there first — a few times, then the
     /// conflict is the caller's. Returns the context carrying the signed change.
+    ///
+    /// The caller's groups manager is used throughout, so one change and what goes
+    /// with it — an upload, the read-back — share one day's group credential.
     async fn apply_group_change(
-        &mut self,
+        &self,
+        groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
         stored_revision: u32,
         mut build: impl FnMut(
@@ -958,7 +956,6 @@ impl<S: Store> Manager<S, Registered> {
         let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
             GroupMasterKey::new(*master_key_bytes),
         ));
-        let mut groups_manager = Box::pin(self.groups_manager()).await?;
 
         let mut revision = stored_revision;
         let mut conflicts = 0;
@@ -974,8 +971,7 @@ impl<S: Store> Manager<S, Registered> {
                     if conflicts < GROUP_UPDATE_CONFLICT_RETRIES =>
                 {
                     conflicts += 1;
-                    let server =
-                        fetch_group(&mut groups_manager, &mut csprng, master_key_bytes).await?;
+                    let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
                     debug!(
                         from = revision,
                         to = server.version,
@@ -5093,14 +5089,6 @@ mod tests {
     fn update_actions(
         clearing_labels: &[Aci],
         update: &GroupUpdate,
-        version: u32,
-    ) -> group_change::Actions {
-        update_actions_with_avatar(clearing_labels, update, None, version)
-    }
-
-    fn update_actions_with_avatar(
-        clearing_labels: &[Aci],
-        update: &GroupUpdate,
         avatar_path: Option<&str>,
         version: u32,
     ) -> group_change::Actions {
@@ -5204,7 +5192,7 @@ mod tests {
             ..Default::default()
         };
 
-        let actions = update_actions(&[], &update, 9);
+        let actions = update_actions(&[], &update, None, 9);
 
         assert_eq!(actions.version, 9);
         assert!(actions.source_user_id.is_empty());
@@ -5223,13 +5211,8 @@ mod tests {
     }
 
     #[test]
-    fn a_new_group_photo_is_named_by_its_uploaded_path() {
-        let update = GroupUpdate {
-            avatar: Some(GroupAvatarEdit::Set(vec![0xff, 0xd8, 0xff])),
-            ..Default::default()
-        };
-
-        let actions = update_actions_with_avatar(&[], &update, Some("groups/abc/def"), 4);
+    fn an_uploaded_group_photo_is_named_by_its_path() {
+        let actions = update_actions(&[], &GroupUpdate::default(), Some("groups/abc/def"), 4);
 
         assert_eq!(
             actions.modify_avatar.map(|a| a.avatar).as_deref(),
@@ -5239,25 +5222,13 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_group_photo_is_an_empty_path() {
-        let update = GroupUpdate {
-            avatar: Some(GroupAvatarEdit::Remove),
-            ..Default::default()
-        };
-
-        let actions = update_actions_with_avatar(&[], &update, Some(""), 4);
-
-        assert_eq!(actions.modify_avatar.map(|a| a.avatar).as_deref(), Some(""));
-    }
-
-    #[test]
     fn only_admins_may_send_is_a_flag_not_an_access_rule() {
         let update = GroupUpdate {
             announcements_only: Some(true),
             ..Default::default()
         };
 
-        let actions = update_actions(&[], &update, 2);
+        let actions = update_actions(&[], &update, None, 2);
 
         assert_eq!(
             actions
@@ -5314,7 +5285,7 @@ mod tests {
             ..Default::default()
         };
 
-        let actions = update_actions(&[losing], &update, 2);
+        let actions = update_actions(&[losing], &update, None, 2);
 
         assert_eq!(
             actions
