@@ -42,6 +42,24 @@ impl From<GroupAccess> for AccessRequired {
     }
 }
 
+/// A new photo for a group, or none: [`GroupUpdate::avatar`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum GroupAvatarEdit {
+    Remove,
+    /// The image to show, as Signal's clients send one: the caller sizes and encodes
+    /// it, as a JPEG. It is encrypted padded, so it comes back byte for byte.
+    Set(Vec<u8>),
+}
+
+impl std::fmt::Debug for GroupAvatarEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Remove => f.write_str("Remove"),
+            Self::Set(bytes) => write!(f, "Set({} bytes)", bytes.len()),
+        }
+    }
+}
+
 /// The attributes a group change can carry, for [`Manager::update_group`](crate::Manager::update_group).
 ///
 /// `None` leaves a field as it is. An empty description clears it; a zero timer turns
@@ -55,6 +73,7 @@ impl From<GroupAccess> for AccessRequired {
 pub struct GroupUpdate {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub avatar: Option<GroupAvatarEdit>,
     pub expire_timer_seconds: Option<u32>,
     pub attributes_access: Option<GroupAccess>,
     pub members_access: Option<GroupAccess>,
@@ -492,6 +511,21 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+        assert!(!GroupUpdate {
+            avatar: Some(GroupAvatarEdit::Remove),
+            ..Default::default()
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn a_group_photo_is_logged_by_its_size_not_its_bytes() {
+        let update = GroupUpdate {
+            avatar: Some(GroupAvatarEdit::Set(vec![7; 4096])),
+            ..Default::default()
+        };
+
+        assert!(format!("{update:?}").contains("Set(4096 bytes)"));
     }
 
     fn restored_with(members: &[Aci]) -> Group {

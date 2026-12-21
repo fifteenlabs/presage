@@ -1172,7 +1172,9 @@ async fn run<S: Store>(subcommand: Cmd, store: S) -> anyhow::Result<()> {
                 );
             }
 
-            let master_key = manager.create_group(&name, None, None, &member).await?;
+            let master_key = manager
+                .create_group(&name, None, None, None, &member)
+                .await?;
             println!("created group {name:?}");
             println!("master key: {}", hex::encode(master_key));
 
