@@ -505,13 +505,15 @@ pub trait ContentsStore: Send + Sync {
 
     /// Mark the row addressed by `thread`, `ts` and `author` deleted for
     /// everyone, as a backup `RemoteDeletedMessage` or `AdminDeletedMessage`
-    /// records it. The row is an empty message, so a store that cannot mark
-    /// it deleted should remove it.
+    /// records it. `admin` is the group admin who deleted it, or `None` when
+    /// its author did or the backup names no admin we know. The row is an empty
+    /// message, so a store that cannot mark it deleted should remove it.
     fn restore_backup_deletion(
         &self,
         thread: &Thread,
         ts: u64,
         author: &ServiceId,
+        admin: Option<&ServiceId>,
         deleted_at_ms: u64,
     ) -> impl Future<Output = Result<(), Self::ContentsStoreError>> + Send;
 

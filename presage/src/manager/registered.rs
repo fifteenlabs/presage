@@ -3709,6 +3709,7 @@ impl<S: Store> Manager<S, Registered> {
                     &deletion.thread,
                     deletion.ts,
                     &deletion.author,
+                    deletion.admin.as_ref(),
                     deletion.deleted_at_ms,
                 )
                 .await

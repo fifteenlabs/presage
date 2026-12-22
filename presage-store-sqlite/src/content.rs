@@ -297,6 +297,7 @@ impl ContentsStore for SqliteStore {
         thread: &Thread,
         ts: u64,
         _author: &ServiceId,
+        _admin: Option<&ServiceId>,
         _deleted_at_ms: u64,
     ) -> Result<(), Self::ContentsStoreError> {
         self.clone().delete_message(thread, ts).await?;
@@ -1053,7 +1054,7 @@ mod test {
         store.save_message(&thread, tombstone).await?;
         assert!(store.message(&thread, 1_000).await?.is_some());
         store
-            .restore_backup_deletion(&thread, 1_000, &author, 1_001)
+            .restore_backup_deletion(&thread, 1_000, &author, None, 1_001)
             .await?;
         assert!(store.message(&thread, 1_000).await?.is_none());
 
