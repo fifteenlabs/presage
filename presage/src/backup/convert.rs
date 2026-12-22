@@ -927,6 +927,9 @@ pub struct BackupDeletion {
     pub thread: Thread,
     pub ts: u64,
     pub author: ServiceId,
+    /// The group admin who deleted it. `None` when its author did, or when the
+    /// admin can't be resolved.
+    pub admin: Option<ServiceId>,
     /// The backup doesn't record when it was deleted, so this is when the
     /// message arrived.
     pub deleted_at_ms: u64,
@@ -938,17 +941,19 @@ pub fn chat_item_deletion(
     chats: &HashMap<u64, Thread>,
     our_aci: Aci,
 ) -> Option<BackupDeletion> {
-    if !matches!(
-        item.item,
-        Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_))
-    ) {
-        return None;
-    }
+    let admin = match item.item.as_ref()? {
+        Item::RemoteDeletedMessage(_) => None,
+        Item::AdminDeletedMessage(deleted) => recipients
+            .get(&deleted.admin_id)
+            .and_then(|admin| admin.service_id),
+        _ => return None,
+    };
     let (thread, ts, author) = stored_row_address(item, recipients, chats, our_aci)?;
     Some(BackupDeletion {
         thread,
         ts,
         author,
+        admin: admin.filter(|admin| *admin != author),
         deleted_at_ms: arrival_ms(item),
     })
 }
@@ -3217,6 +3222,32 @@ mod tests {
             assert_eq!(deletion.author, row.content.metadata.sender);
             assert_eq!(deletion.deleted_at_ms, row.received_at_ms);
         }
+    }
+
+    #[test]
+    fn a_deletion_names_the_admin_who_made_it_unless_the_author_did() {
+        let mut recipients = sender_recipients();
+        recipients.insert(
+            2,
+            RecipientInfo {
+                service_id: Some(ServiceId::Aci(our_aci())),
+                group_master_key: None,
+            },
+        );
+        let deleted_by = |admin_id| {
+            let mut item = incoming_item();
+            item.item = Some(Item::AdminDeletedMessage(backup::AdminDeletedMessage {
+                admin_id,
+            }));
+            chat_item_deletion(&item, &recipients, &all_chats(), our_aci())
+                .expect("deletion")
+                .admin
+        };
+        assert_eq!(deleted_by(2), Some(ServiceId::Aci(our_aci())));
+        assert_eq!(deleted_by(1), None, "the author is the admin");
+        assert_eq!(deleted_by(99), None, "no such recipient");
+        let by_author = deletion_of(&remote_deleted(incoming_item())).expect("deletion");
+        assert_eq!(by_author.admin, None);
     }
 
     #[test]

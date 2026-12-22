@@ -3709,6 +3709,7 @@ impl<S: Store> Manager<S, Registered> {
                     &deletion.thread,
                     deletion.ts,
                     &deletion.author,
+                    deletion.admin.as_ref(),
                     deletion.deleted_at_ms,
                 )
                 .await
@@ -4655,6 +4656,15 @@ async fn save_message<S: Store>(
                         warn!(%thread, ts, "could not find message to delete in thread");
                         None
                     }
+                }
+                DataMessage {
+                    admin_delete: Some(_),
+                    ..
+                } => {
+                    // Whether the sender is a group admin, and what the delete
+                    // does to the message, is up to the app layer.
+                    debug!(%thread, "admin delete left to the app");
+                    None
                 }
                 _ => Some(message),
             }
