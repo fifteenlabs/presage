@@ -4657,6 +4657,15 @@ async fn save_message<S: Store>(
                         None
                     }
                 }
+                DataMessage {
+                    admin_delete: Some(_),
+                    ..
+                } => {
+                    // Whether the sender is a group admin, and what the delete
+                    // does to the message, is up to the app layer.
+                    debug!(%thread, "admin delete left to the app");
+                    None
+                }
                 _ => Some(message),
             }
         }
