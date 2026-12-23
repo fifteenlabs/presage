@@ -20,8 +20,8 @@ use libsignal_service::{
     content::{CallMessage, Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{
-        decrypt_group, AccessControl, AccessRequired, CredentialsCache, CredentialsCacheError,
-        GroupMemberCandidate, GroupOperations, GroupsManager, Role, Timer,
+        decrypt_group, AccessControl, AccessRequired, BannedMember, CredentialsCache,
+        CredentialsCacheError, GroupMemberCandidate, GroupOperations, GroupsManager, Role, Timer,
     },
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
@@ -808,11 +808,17 @@ impl<S: Store> Manager<S, Registered> {
     /// rest are invited, and join when they accept. Ids that are already in the
     /// group, and this account's own, are dropped rather than sent — the server
     /// refuses a change that re-adds a member. It also refuses to add anyone still
-    /// banned, so an add lifts their ban in the same change, as Signal-Android and
-    /// Signal-Desktop do. Everything else `update_group` says
-    /// about revisions, conflicts and telling the members holds here too; the
-    /// returned context must reach the invitees as well, which
-    /// `send_message_to_group` now does.
+    /// banned, so an add lifts their ban in the same change. Removing a member bans
+    /// them, so they can't come back through the group link; withdrawing an
+    /// invitation doesn't. Signal-Android and Signal-Desktop do the same.
+    ///
+    /// Someone already gone from the server's copy is neither removed nor banned.
+    /// If that leaves nothing to change, the returned context carries no change,
+    /// only the group's current revision.
+    ///
+    /// Everything else `update_group` says about revisions, conflicts and telling
+    /// the members holds here too; the returned context must reach the invitees as
+    /// well, which `send_message_to_group` now does.
     pub async fn update_group_members(
         &mut self,
         master_key_bytes: &GroupMasterKeyBytes,
@@ -837,7 +843,7 @@ impl<S: Store> Manager<S, Registered> {
             .zkgroup_server_public_params;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let (candidates, base) = if update.add.is_empty() {
+        let (candidates, base) = if update.add.is_empty() && update.remove.is_empty() {
             (Vec::new(), GroupBase::stored(&local))
         } else {
             // Only the server's copy says who is banned.
@@ -849,7 +855,7 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
             (candidates, GroupBase::server(&server))
         };
-        let context = self
+        let applied = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
@@ -865,10 +871,23 @@ impl<S: Store> Manager<S, Registered> {
                     )
                 },
             )
-            .await?;
+            .await;
+        let context = match applied {
+            Ok(context) => Some(context),
+            Err(Error::EmptyGroupMembersUpdate) => None,
+            Err(error) => return Err(error),
+        };
         self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
             .await?;
-        Ok(context)
+        if let Some(context) = context {
+            return Ok(context);
+        }
+        let revision = self.stored_group(master_key_bytes).await?.revision;
+        Ok(GroupContextV2 {
+            master_key: Some(master_key_bytes.to_vec()),
+            revision: Some(revision),
+            group_change: None,
+        })
     }
 
     /// Leave a group, promoting `promote_to_admin` on the way out.
@@ -3928,17 +3947,23 @@ async fn fetch_group<E: std::error::Error>(
     Ok(decrypt_group(master_key_bytes, encrypted)?)
 }
 
+/// How many bans a group keeps: Signal-Android's default for the group size limit,
+/// which it and Signal-Desktop also use for bans.
+const MAX_BANNED_MEMBERS: usize = 1001;
+
 /// The copy of a group a change is built against.
 struct GroupBase {
     revision: u32,
+    members: Vec<Aci>,
     /// Empty for a stored group, which doesn't keep them.
-    banned: Vec<ServiceId>,
+    banned: Vec<BannedMember>,
 }
 
 impl GroupBase {
     fn stored(group: &Group) -> Self {
         Self {
             revision: group.revision,
+            members: group.members.iter().map(|m| m.aci).collect(),
             banned: Vec::new(),
         }
     }
@@ -3946,8 +3971,13 @@ impl GroupBase {
     fn server(group: &libsignal_service::groups_v2::Group) -> Self {
         Self {
             revision: group.version,
-            banned: group.members_banned.iter().map(|m| m.user_id).collect(),
+            members: group.members.iter().map(|m| m.aci).collect(),
+            banned: group.members_banned.clone(),
         }
+    }
+
+    fn is_banned(&self, service_id: ServiceId) -> bool {
+        self.banned.iter().any(|m| m.user_id == service_id)
     }
 
     fn next_version(&self) -> u32 {
@@ -3999,6 +4029,38 @@ fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
     })
 }
 
+/// Who a membership change bans, and whose ban it lifts: everyone it adds, and
+/// the oldest bans when the new ones don't fit.
+fn ban_changes(
+    base: &GroupBase,
+    self_aci: Aci,
+    candidates: &[GroupMemberCandidate],
+    removed: &[Aci],
+) -> (Vec<ServiceId>, Vec<ServiceId>) {
+    let to_ban: Vec<_> = removed
+        .iter()
+        .filter(|aci| **aci != self_aci)
+        .map(|aci| ServiceId::from(*aci))
+        .filter(|id| !base.is_banned(*id))
+        .collect();
+    let mut to_unban: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.service_id)
+        .filter(|id| base.is_banned(*id))
+        .collect();
+    if !to_ban.is_empty() {
+        let mut kept: Vec<_> = base
+            .banned
+            .iter()
+            .filter(|m| !to_unban.contains(&m.user_id))
+            .collect();
+        kept.sort_by_key(|m| m.timestamp);
+        let excess = (kept.len() + to_ban.len()).saturating_sub(MAX_BANNED_MEMBERS);
+        to_unban.extend(kept.iter().take(excess).map(|m| m.user_id));
+    }
+    (to_ban, to_unban)
+}
+
 fn group_members_actions<E: std::error::Error>(
     operations: &GroupOperations,
     self_aci: Aci,
@@ -4007,16 +4069,12 @@ fn group_members_actions<E: std::error::Error>(
     server_public_params: &ServerPublicParams,
     base: &GroupBase,
 ) -> Result<group_change::Actions, Error<E>> {
-    let mut actions = group_change::Actions {
+    let unchanged = group_change::Actions {
         version: base.next_version(),
         ..Default::default()
     };
+    let mut actions = unchanged.clone();
     for candidate in candidates {
-        if base.banned.contains(&candidate.service_id) {
-            actions
-                .delete_members_banned
-                .push(operations.build_delete_banned_member_action(candidate.service_id)?);
-        }
         match &candidate.credential {
             Some(credential) => {
                 actions
@@ -4036,10 +4094,27 @@ fn group_members_actions<E: std::error::Error>(
             ),
         }
     }
-    for aci in &update.remove {
+    let removed: Vec<_> = update
+        .remove
+        .iter()
+        .copied()
+        .filter(|aci| base.members.contains(aci))
+        .collect();
+    for aci in &removed {
         actions
             .delete_members
             .push(operations.build_remove_member_action(*aci)?);
+    }
+    let (to_ban, to_unban) = ban_changes(base, self_aci, candidates, &removed);
+    for service_id in to_ban {
+        actions
+            .add_members_banned
+            .push(operations.build_add_banned_member_action(service_id)?);
+    }
+    for service_id in to_unban {
+        actions
+            .delete_members_banned
+            .push(operations.build_delete_banned_member_action(service_id)?);
     }
     for service_id in &update.remove_pending {
         actions
@@ -4055,6 +4130,9 @@ fn group_members_actions<E: std::error::Error>(
         actions
             .modify_member_roles
             .push(operations.build_modify_member_role_action(*aci, Role::Default)?);
+    }
+    if actions == unchanged {
+        return Err(Error::EmptyGroupMembersUpdate);
     }
     Ok(actions)
 }
@@ -5207,6 +5285,7 @@ mod tests {
             &params,
             &GroupBase {
                 revision: 4,
+                members: vec![me, removed, promoted],
                 banned: vec![],
             },
         )
@@ -5217,11 +5296,102 @@ mod tests {
         assert_eq!(actions.add_members_pending_profile_key.len(), 1);
         assert!(actions.delete_members_banned.is_empty());
         assert_eq!(actions.delete_members.len(), 1);
+        assert_eq!(
+            actions.add_members_banned,
+            vec![operations
+                .build_add_banned_member_action(removed.into())
+                .unwrap()]
+        );
         assert_eq!(actions.modify_member_roles.len(), 1);
         assert_eq!(
             actions.modify_member_roles[0].role,
             i32::from(Role::Administrator)
         );
+    }
+
+    fn banned(user_id: ServiceId, timestamp: u64) -> BannedMember {
+        BannedMember { user_id, timestamp }
+    }
+
+    #[test]
+    fn removing_a_member_bans_them_once_and_never_bans_us() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let already_banned = Aci::from(Uuid::from_u128(3));
+        let base = GroupBase {
+            revision: 4,
+            members: vec![],
+            banned: vec![banned(already_banned.into(), 0)],
+        };
+
+        let (to_ban, to_unban) = ban_changes(&base, me, &[], &[me, removed, already_banned]);
+
+        assert_eq!(to_ban, vec![ServiceId::from(removed)]);
+        assert!(to_unban.is_empty());
+    }
+
+    #[test]
+    fn a_member_already_gone_is_neither_removed_nor_banned() {
+        let operations = operations();
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let gone = Aci::from(Uuid::from_u128(3));
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+        let base = GroupBase {
+            revision: 4,
+            members: vec![me, removed],
+            banned: vec![],
+        };
+        let removing = |remove| {
+            group_members_actions::<std::io::Error>(
+                &operations,
+                me,
+                &[],
+                &GroupMembersUpdate {
+                    remove,
+                    ..Default::default()
+                },
+                &params,
+                &base,
+            )
+        };
+
+        let actions = removing(vec![removed, gone]).unwrap();
+        assert_eq!(
+            actions.delete_members,
+            vec![operations.build_remove_member_action(removed).unwrap()]
+        );
+        assert_eq!(actions.add_members_banned.len(), 1);
+
+        assert!(matches!(
+            removing(vec![gone]),
+            Err(Error::EmptyGroupMembersUpdate)
+        ));
+    }
+
+    #[test]
+    fn a_ban_that_does_not_fit_lifts_the_oldest() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let id = |n: usize| ServiceId::from(Aci::from(Uuid::from_u128(n as u128 + 10)));
+        // Newest first, so the order they come in isn't what picks the oldest.
+        let mut base = GroupBase {
+            revision: 4,
+            members: vec![],
+            banned: (0..MAX_BANNED_MEMBERS)
+                .rev()
+                .map(|n| banned(id(n), n as u64))
+                .collect(),
+        };
+
+        let (to_ban, to_unban) = ban_changes(&base, me, &[], &[removed]);
+        assert_eq!(to_ban, vec![ServiceId::from(removed)]);
+        assert_eq!(to_unban, vec![id(0)]);
+
+        base.banned.pop();
+        let (_, to_unban) = ban_changes(&base, me, &[], &[removed]);
+        assert!(to_unban.is_empty());
     }
 
     #[test]
@@ -5233,7 +5403,8 @@ mod tests {
         let still_banned = ServiceId::from(Aci::from(Uuid::from_u128(4)));
         let base = GroupBase {
             revision: 4,
-            banned: vec![removed, still_banned],
+            members: vec![me],
+            banned: vec![banned(removed, 0), banned(still_banned, 0)],
         };
         let candidates = [removed, newcomer].map(|service_id| GroupMemberCandidate {
             service_id,
