@@ -146,12 +146,16 @@ fn message_attachment_to_pointer(ma: &backup::MessageAttachment) -> AttachmentPo
         AttachmentFlag::Borderless => Some(AttachPointerFlags::Borderless as u32),
         AttachmentFlag::Gif => Some(AttachPointerFlags::Gif as u32),
     };
-    match ma.pointer.as_ref() {
+    let pointer = match ma.pointer.as_ref() {
         Some(fp) => file_pointer_to_attachment_pointer(fp, flags),
         None => AttachmentPointer {
             flags,
             ..Default::default()
         },
+    };
+    AttachmentPointer {
+        client_uuid: ma.client_uuid.clone(),
+        ..pointer
     }
 }
 
@@ -3315,6 +3319,7 @@ mod tests {
     fn an_attachment_without_a_transit_copy_keeps_its_place_and_metadata() {
         let mut missing = without_transit(transit_photo("k-2"));
         missing.flag = AttachmentFlag::Gif as i32;
+        missing.client_uuid = Some(vec![2; 16]);
         let pointer = missing.pointer.as_mut().expect("a pointer");
         pointer.file_name = Some("beach.jpg".to_string());
         pointer.width = Some(640);
@@ -3349,6 +3354,7 @@ mod tests {
                 height: Some(480),
                 caption: Some("the beach".to_string()),
                 blur_hash: Some("LEHV6n".to_string()),
+                client_uuid: Some(vec![2; 16]),
                 ..Default::default()
             }
         );
