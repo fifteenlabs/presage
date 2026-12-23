@@ -74,8 +74,8 @@ use tracing::{debug, error, info, trace, warn, Instrument};
 use url::Url;
 
 use super::group_updates::{
-    ignores_non_member, posted_message, save_newest, take_signed_change, update_group_of,
-    GroupUpdated, QueueProgress,
+    ignores_non_member, posted_message, save_after_edit, save_newest, take_signed_change,
+    update_group_of, GroupUpdated, QueueProgress,
 };
 use crate::backup::{
     convert::BackupEdit,
@@ -790,8 +790,13 @@ impl<S: Store> Manager<S, Registered> {
             self.cache_uploaded_group_avatar(master_key_bytes, bytes, path)
                 .await;
         }
-        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
-            .await?;
+        self.save_group_from_server(
+            &mut groups_manager,
+            master_key_bytes,
+            &local,
+            context.revision,
+        )
+        .await?;
         Ok(context)
     }
 
@@ -889,7 +894,8 @@ impl<S: Store> Manager<S, Registered> {
             Err(Error::EmptyGroupMembersUpdate) => None,
             Err(error) => return Err(error),
         };
-        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
+        let own = context.as_ref().and_then(|context| context.revision);
+        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local, own)
             .await?;
         if let Some(context) = context {
             return Ok(context);
@@ -949,11 +955,12 @@ impl<S: Store> Manager<S, Registered> {
 
         let mut left = local;
         left.mark_left(self_aci, promote_to_admin, context.revision);
-        save_newest(
+        save_after_edit(
             &self.store,
             &self.state.queue_progress,
             *master_key_bytes,
             left,
+            context.revision,
         )
         .await?;
         Ok(context)
@@ -970,20 +977,23 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     /// Read the group back from the server and store it, keeping what only this
-    /// device knows — the canonical state after a change, as `create_group` does.
+    /// device knows — the canonical state after a change, as `create_group` does. `own`
+    /// is the version our change made, if there was one.
     async fn save_group_from_server(
         &mut self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
         local: &Group,
+        own: Option<u32>,
     ) -> Result<(), Error<S::Error>> {
         let mut csprng = StdRng::from_os_rng();
         let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
-        save_newest(
+        save_after_edit(
             &self.store,
             &self.state.queue_progress,
             *master_key_bytes,
             Group::from_server(server, Some(local)),
+            own,
         )
         .await?;
         Ok(())
@@ -1162,6 +1172,9 @@ impl<S: Store> Manager<S, Registered> {
         Ok(profile)
     }
 
+    /// The photo of a group, fetching the group first if it isn't stored at the version
+    /// the context names. Until the messages that arrived offline are read, that is
+    /// [`Error::QueueNotRead`] instead: the group's newest state would be ahead of them.
     pub async fn retrieve_group_avatar(
         &mut self,
         context: GroupContextV2,
@@ -1180,6 +1193,8 @@ impl<S: Store> Manager<S, Registered> {
             .is_some_and(|group| group.is_current_at(context.revision()))
         {
             local
+        } else if self.state.queue_progress.is_reading() {
+            return Err(Error::QueueNotRead);
         } else {
             let gm = gm.insert(Box::pin(self.groups_manager()).await?);
             refresh_group(
@@ -1782,7 +1797,11 @@ impl<S: Store> Manager<S, Registered> {
                                     // makes an admin counts as one, and before it is saved or
                                     // yielded, so the client never shows it or sends a
                                     // delivery receipt for it.
-                                    let GroupUpdated { group, missed } = update_group_of(
+                                    let GroupUpdated {
+                                        group,
+                                        missed,
+                                        nothing_new,
+                                    } = update_group_of(
                                         &state.store,
                                         &mut state.groups_manager,
                                         &state.queue_progress,
@@ -1807,10 +1826,8 @@ impl<S: Store> Manager<S, Registered> {
                                             .pending
                                             .push_back(Received::Content(Box::new(change)));
                                     }
-                                    if group_change.is_some_and(|change| {
-                                        state.queue_progress.already_shown(&content.body, &change)
-                                    }) {
-                                        debug!("skipping a group change already shown from the group log");
+                                    if nothing_new {
+                                        debug!("skipping a group change that is shown already");
                                         continue;
                                     }
                                     if group.as_ref().is_some_and(|group| {
@@ -2440,6 +2457,9 @@ impl<S: Store> Manager<S, Registered> {
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
     /// [None] such that the chat will keep the current expire timer, as well as potentially attach
     /// link previews. The actually sent message is returned.
+    ///
+    /// A group that isn't loaded yet waits for the messages that arrived offline, like
+    /// [`Self::update_group`], and can return [`Error::Timeout`].
     pub async fn send_message_to_group(
         &mut self,
         master_key_bytes: &[u8],
@@ -2464,16 +2484,23 @@ impl<S: Store> Manager<S, Registered> {
         let self_aci = self.state.data.service_ids.aci();
         let group = match load_group(&self.store, master_key_bytes).await {
             Some(group) if !group.needs_hydration => group,
-            local => refresh_group(
-                &self.store,
-                &mut groups_manager,
-                &self.state.queue_progress,
-                master_key_bytes,
-                local,
-                self_aci,
-            )
-            .await?
-            .ok_or(Error::UnknownGroup)?,
+            _ => {
+                // The messages still to be read may bring the group along.
+                self.state.queue_progress.until_read_for_edit().await?;
+                match load_group(&self.store, master_key_bytes).await {
+                    Some(group) if !group.needs_hydration => group,
+                    local => refresh_group(
+                        &self.store,
+                        &mut groups_manager,
+                        &self.state.queue_progress,
+                        master_key_bytes,
+                        local,
+                        self_aci,
+                    )
+                    .await?
+                    .ok_or(Error::UnknownGroup)?,
+                }
+            }
         };
 
         stamp_group_context(&mut content_body, &master_key_bytes, group.revision);
