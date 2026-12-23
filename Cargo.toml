@@ -11,5 +11,5 @@ quickcheck_async = { git = 'https://github.com/nytopop/quickcheck_async', rev = 
 libsqlite3-sys = { version = "0.36.0", git = "https://github.com/whisperfish/rusqlite", rev = '2a42b3354c9194700d08aa070f70a131a470e7dc' }
 
 [patch."https://github.com/whisperfish/libsignal-service-rs.git"]
-libsignal-service = { git = "https://github.com/fifteenlabs/libsignal-service-rs", rev = "3bfd219c529786a60fc3dc90e9e72a2042479e52" }
+libsignal-service = { git = "https://github.com/fifteenlabs/libsignal-service-rs", rev = "be2e1088ca6d2572c44c62588b606e2188c6d282" }
 

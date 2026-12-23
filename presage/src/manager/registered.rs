@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -73,6 +73,10 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn, Instrument};
 use url::Url;
 
+use super::group_updates::{
+    ignores_non_member, posted_message, take_signed_change, update_group_of, GroupUpdated,
+    QueueProgress,
+};
 use crate::backup::{
     convert::BackupEdit,
     convert::{self, RecipientInfo},
@@ -137,6 +141,8 @@ pub struct Registered {
     /// distinct, so this is marginally stricter than needed, but PNI sessions
     /// are rare and the alternative is two maps to keep in step.
     pub(crate) session_locks: SessionLocks,
+    /// How far the receive loop has read; it and every clone share one.
+    pub(crate) queue_progress: QueueProgress,
 
     pub(crate) data: Arc<RegistrationData>,
     /// Our profile key: `data`'s, until the account record carries one the
@@ -161,6 +167,7 @@ impl Registered {
             receives_stories: Arc::new(AtomicBool::new(true)),
             unidentified_sender_certificate: Default::default(),
             session_locks: Default::default(),
+            queue_progress: Default::default(),
             profile_key: Arc::new(std::sync::RwLock::new(data.profile_key)),
             data: Arc::new(data),
         }
@@ -720,7 +727,9 @@ impl<S: Store> Manager<S, Registered> {
     /// Change a group's attributes in one revision.
     ///
     /// Everything set on `update` goes into a single change, so the members see one
-    /// revision bump however many fields moved. The change is built against the stored
+    /// revision bump however many fields moved. While messages that arrived offline are
+    /// still being read, this waits for the last of them, so the receive loop has to be
+    /// running and must not wait for this. The change is built against the stored
     /// revision; when another client got there first the server refuses it, and the
     /// group is refetched and the change rebuilt against what it became — a few times,
     /// after which the conflict is returned. The group is then read back and saved, as
@@ -742,6 +751,7 @@ impl<S: Store> Manager<S, Registered> {
         if update.is_empty() {
             return Err(Error::EmptyGroupUpdate);
         }
+        self.state.queue_progress.until_read().await?;
         let local = self.stored_group(master_key_bytes).await?;
         let clearing = update
             .member_label_access
@@ -825,6 +835,7 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         mut update: GroupMembersUpdate,
     ) -> Result<GroupContextV2, Error<S::Error>> {
+        self.state.queue_progress.until_read().await?;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         if !local.is_member(self_aci) {
@@ -907,6 +918,7 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         promote_to_admin: &[Aci],
     ) -> Result<GroupContextV2, Error<S::Error>> {
+        self.state.queue_progress.until_read().await?;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         let pending_self = local.is_pending(ServiceId::from(self_aci));
@@ -937,6 +949,7 @@ impl<S: Store> Manager<S, Registered> {
 
         let mut left = local;
         left.mark_left(self_aci, promote_to_admin, context.revision);
+        self.state.queue_progress.mark_ahead(*master_key_bytes);
         self.store.save_group(*master_key_bytes, left).await?;
         Ok(context)
     }
@@ -961,6 +974,7 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<(), Error<S::Error>> {
         let mut csprng = StdRng::from_os_rng();
         let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
+        self.state.queue_progress.mark_ahead(*master_key_bytes);
         self.store
             .save_group(*master_key_bytes, Group::from_server(server, Some(local)))
             .await?;
@@ -1163,6 +1177,7 @@ impl<S: Store> Manager<S, Registered> {
             refresh_group(
                 &self.store,
                 gm,
+                &self.state.queue_progress,
                 master_key_bytes,
                 local,
                 self.state.data.service_ids.aci(),
@@ -1316,13 +1331,19 @@ impl<S: Store> Manager<S, Registered> {
             service_cipher_aci: ServiceCipher<AciStore>,
             service_cipher_pni: ServiceCipher<PniStore>,
             groups_manager: GroupsManager<GroupCredentials>,
+            queue_progress: QueueProgress,
             service_ids: ServiceIds,
             message_sender: MessageSender<AciStore>,
             master_key: Option<MasterKey>,
             account_entropy_pool: Option<AccountEntropyPool>,
             registration_type: RegistrationType,
+            /// Read and saved, and still to be yielded.
+            pending: VecDeque<Received>,
             _refresh_registration: future::RemoteHandle<()>,
         }
+
+        // Before connecting, so that nothing refreshes groups in the meantime.
+        self.state.queue_progress.reading();
 
         let identified_push_service = self.identified_push_service();
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
@@ -1379,11 +1400,13 @@ impl<S: Store> Manager<S, Registered> {
             service_cipher_aci: self.new_service_cipher_aci(),
             service_cipher_pni: self.new_service_cipher_pni(),
             groups_manager: Box::pin(self.groups_manager()).await?,
+            queue_progress: self.state.queue_progress.clone(),
             service_ids: self.state.data.service_ids.clone(),
             message_sender: self.new_message_sender().await?,
             master_key: self.master_key().await?,
             account_entropy_pool: self.account_entropy_pool().await?,
             registration_type: self.registration_type(),
+            pending: VecDeque::new(),
             _refresh_registration: refresh_registration_handle,
         };
 
@@ -1394,11 +1417,15 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
+                    if let Some(received) = state.pending.pop_front() {
+                        return Some((received, state));
+                    }
                     match state.encrypted_messages.next().await {
                         Some(Ok(Incoming::Envelope {
                             envelope,
                             server_delivered_timestamp,
                         })) => {
+                            state.queue_progress.message_read();
                             let failed_timestamp = envelope.client_timestamp();
                             let opened = {
                                 // the permit is released at the end of the block (impl Drop)
@@ -1436,7 +1463,13 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                             };
                             match opened {
-                                Ok(Some(content)) => {
+                                Ok(Some(mut content)) => {
+                                    // First, so nothing below takes a forged change for real.
+                                    let group_change = take_signed_change(
+                                        state.groups_manager.server_public_params(),
+                                        &mut content.body,
+                                    );
+
                                     // Before anything is saved, yielded or acknowledged, so a
                                     // blocked contact gets no delivery receipt and the client
                                     // never shows, counts or downloads what they sent.
@@ -1741,13 +1774,52 @@ impl<S: Store> Manager<S, Registered> {
                                     // makes an admin counts as one, and before it is saved or
                                     // yielded, so the client never shows it or sends a
                                     // delivery receipt for it.
-                                    let group = group_after_update(
+                                    let GroupUpdated { group, missed } = update_group_of(
                                         &state.store,
                                         &mut state.groups_manager,
-                                        &content.body,
+                                        &state.queue_progress,
+                                        &content,
+                                        group_change.as_ref(),
                                         state.service_ids.aci(),
                                     )
                                     .await;
+                                    // Saved in order, ahead of the message that led to them.
+                                    for change in missed {
+                                        if let Err(error) = save_message(
+                                            &mut state.store,
+                                            &mut state.identified_websocket,
+                                            change.clone(),
+                                            None,
+                                        )
+                                        .await
+                                        {
+                                            error!(%error, "error saving a missed group change");
+                                        }
+                                        state
+                                            .pending
+                                            .push_back(Received::Content(Box::new(change)));
+                                    }
+                                    if group_change.is_some_and(|change| {
+                                        state.queue_progress.already_shown(&content.body, &change)
+                                    }) {
+                                        debug!("skipping a group change already shown from the group log");
+                                        continue;
+                                    }
+                                    if group.as_ref().is_some_and(|group| {
+                                        ignores_non_member(
+                                            &content.body,
+                                            group,
+                                            &content.metadata.sender,
+                                            state.service_ids.aci(),
+                                        )
+                                    }) {
+                                        info!(
+                                            sender = %content.metadata.sender.service_id_string(),
+                                            timestamp = content.metadata.client_timestamp.timestamp_millis(),
+                                            "dropping a message to a group that its sender or this account isn't in"
+                                        );
+                                        continue;
+                                    }
                                     if group.is_some_and(|group| {
                                         ignores_announcement_only(
                                             &content.body,
@@ -1774,7 +1846,10 @@ impl<S: Store> Manager<S, Registered> {
                                         error!(%error, "error saving message to store");
                                     }
 
-                                    return Some((Received::Content(Box::new(content)), state));
+                                    state
+                                        .pending
+                                        .push_back(Received::Content(Box::new(content)));
+                                    continue;
                                 }
                                 Ok(None) => {
                                     debug!("empty envelope, message will be skipped!")
@@ -1835,6 +1910,7 @@ impl<S: Store> Manager<S, Registered> {
                         }
                         Some(Ok(Incoming::QueueEmpty)) => {
                             debug!("got empty queue");
+                            state.queue_progress.read();
                             if state.account_entropy_pool.is_none() {
                                 debug!("device does not have the needed keys; requesting from primary device");
 
@@ -1861,6 +1937,7 @@ impl<S: Store> Manager<S, Registered> {
                             return Some((Received::QueueEmpty, state));
                         }
                         Some(Ok(Incoming::Disconnected(reason))) => {
+                            state.queue_progress.reading();
                             return Some((Received::Disconnected(reason), state));
                         }
                         Some(Err(error)) => {
@@ -2380,6 +2457,7 @@ impl<S: Store> Manager<S, Registered> {
         let Some(group) = upsert_group(
             &self.store,
             &mut groups_manager,
+            &self.state.queue_progress,
             &master_key_bytes,
             &0,
             self_aci,
@@ -3149,12 +3227,8 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
-    pub async fn hydrate_groups(&mut self) -> Result<(), Error<S::Error>> {
-        // Each worker owns a `GroupsManager` and fetches one credential, so this
-        // bounds both — not the number of groups.
-        const HYDRATION_WORKERS: usize = 5;
-
-        let stubs: Vec<libsignal_service::zkgroup::GroupMasterKeyBytes> = self
+    async fn groups_to_hydrate(&self) -> Result<Vec<GroupMasterKeyBytes>, Error<S::Error>> {
+        Ok(self
             .store
             .groups()
             .await?
@@ -3164,7 +3238,24 @@ impl<S: Store> Manager<S, Registered> {
             })
             .filter(|(_, g)| g.needs_hydration)
             .map(|(mk, _)| mk)
-            .collect();
+            .collect())
+    }
+
+    /// Fetches the groups known only by their key, or restored from a backup.
+    ///
+    /// Waits, like [`Self::update_group`], for the messages that arrived offline to be
+    /// read: until then each group is brought along by its own messages.
+    pub async fn hydrate_groups(&mut self) -> Result<(), Error<S::Error>> {
+        // Each worker owns a `GroupsManager` and fetches one credential, so this
+        // bounds both — not the number of groups.
+        const HYDRATION_WORKERS: usize = 5;
+
+        if self.groups_to_hydrate().await?.is_empty() {
+            return Ok(());
+        }
+        self.state.queue_progress.until_read().await?;
+        // Read again: messages have brought some of them along meanwhile.
+        let stubs = self.groups_to_hydrate().await?;
 
         info!(count = stubs.len(), "hydrating groups");
         let Some(&first) = stubs.first() else {
@@ -3215,6 +3306,7 @@ impl<S: Store> Manager<S, Registered> {
             match fetch_and_store_group(
                 &self.store,
                 &mut groups_manager,
+                &self.state.queue_progress,
                 master_key,
                 local,
                 self_aci,
@@ -3914,7 +4006,7 @@ const GROUP_UPDATE_CONFLICT_RETRIES: u32 = 3;
 /// pass rather than once per manager. libsignal never clears the cache and writes it
 /// only on a miss for today's key, so a seeded copy is never refetched.
 #[derive(Clone, Default)]
-struct GroupCredentials(HashMap<u64, AuthCredentialWithPniResponse>);
+pub(super) struct GroupCredentials(HashMap<u64, AuthCredentialWithPniResponse>);
 
 impl CredentialsCache for GroupCredentials {
     fn clear(&mut self) -> Result<(), CredentialsCacheError> {
@@ -4181,6 +4273,7 @@ fn leave_orphans_the_group(group: &Group, self_aci: Aci, promote_to_admin: &[Aci
 async fn upsert_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
     master_key_bytes: &[u8],
     revision: &u32,
     self_aci: Aci,
@@ -4193,10 +4286,13 @@ async fn upsert_group<S: Store>(
     {
         return Ok(local);
     }
-    refresh_group(store, groups_manager, master_key, local, self_aci).await
+    refresh_group(store, groups_manager, progress, master_key, local, self_aci).await
 }
 
-async fn load_group<S: Store>(store: &S, master_key: GroupMasterKeyBytes) -> Option<Group> {
+pub(super) async fn load_group<S: Store>(
+    store: &S,
+    master_key: GroupMasterKeyBytes,
+) -> Option<Group> {
     match store.group(master_key).await {
         Ok(Some(group)) => {
             debug!(group_name =? group.title, "loaded group from local db");
@@ -4210,76 +4306,19 @@ async fn load_group<S: Store>(store: &S, master_key: GroupMasterKeyBytes) -> Opt
     }
 }
 
-/// The group a received message belongs to, as it stands after the
-/// message's own group update: a message that names its group's revision
-/// first brings the stored group up to it, and one that names no revision is
-/// checked against the stored group. A typing message names its group by id
-/// and carries no update.
-///
-/// `None` for a message outside a group, for a group that can't be read, and
-/// when the update couldn't reach the named revision: the stored copy left
-/// then is older than the message, so it can't say what the message was
-/// allowed to do.
-async fn group_after_update<S: Store>(
-    store: &S,
-    groups_manager: &mut GroupsManager<GroupCredentials>,
-    body: &ContentBody,
-    self_aci: Aci,
-) -> Option<Group> {
-    if let ContentBody::TypingMessage(typing) = body {
-        let id = typing.group_id.as_deref()?;
-        return group_by_id(store, id).await.unwrap_or_else(|error| {
-            warn!(%error, "could not read the group of a typing message");
-            None
-        });
-    }
-    let context = posted_message(body)?.group_v2.as_ref()?;
-    let master_key = context.master_key.as_deref()?;
-    match context.revision {
-        Some(revision) => upsert_group(store, groups_manager, master_key, &revision, self_aci)
-            .await
-            .ok()
-            .flatten()
-            .inspect(|group| trace!(?group, "upserted group"))
-            .filter(|group| group.revision >= revision),
-        None => group_by_master_key(store, Some(master_key))
-            .await
-            .unwrap_or_else(|error| {
-                warn!(%error, "could not read the group of a message");
-                None
-            }),
-    }
-}
-
-/// The data message a received message posts: a data message itself, the
-/// new version an edit carries, or what a sent transcript says our other
-/// device sent or edited.
-fn posted_message(body: &ContentBody) -> Option<&DataMessage> {
-    match body {
-        ContentBody::DataMessage(message) => Some(message),
-        ContentBody::EditMessage(edit) => edit.data_message.as_ref(),
-        ContentBody::SynchronizeMessage(SyncMessage {
-            content: Some(SyncContent::Sent(sent)),
-            ..
-        }) => sent
-            .message
-            .as_ref()
-            .or_else(|| sent.edit_message.as_ref()?.data_message.as_ref()),
-        _ => None,
-    }
-}
-
 /// Fetches the group from the server over `local` and stores it; when the fetch
 /// fails the stored copy, if any, is what the caller gets.
 async fn refresh_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     local: Option<Group>,
     self_aci: Aci,
 ) -> Result<Option<Group>, Error<S::Error>> {
     debug!("fetching and saving group");
-    match fetch_and_store_group(store, groups_manager, master_key, local, self_aci).await {
+    match fetch_and_store_group(store, groups_manager, progress, master_key, local, self_aci).await
+    {
         Ok(group) => Ok(group),
         Err(error) => {
             warn!(%error, "failed to fetch encrypted group");
@@ -4288,16 +4327,17 @@ async fn refresh_group<S: Store>(
     }
 }
 
-/// The one way a group reaches the store from the server, shared by boot-time
-/// hydration and the receive path. The credential is checked before the group so
+/// Stores the newest state of a group, for hydration, for a send, and for the receive
+/// path when the group log is refused. The credential is checked before the group so
 /// that an unauthorised account surfaces as `Unauthorized` from here rather than as
 /// every group refusing it — 401 and 403 both arrive as that variant. A group the
 /// server refuses (403, or 404 for one that no longer exists) is what Signal-Desktop
 /// records as left: the local copy minus this account, and no longer waiting for a
 /// hydration that will never come.
-async fn fetch_and_store_group<S: Store>(
+pub(super) async fn fetch_and_store_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     local: Option<Group>,
     self_aci: Aci,
@@ -4327,6 +4367,7 @@ async fn fetch_and_store_group<S: Store>(
             }
             Err(e) => return Err(e),
         };
+    progress.mark_ahead(master_key);
     store.save_group(master_key, group).await?;
     Ok(store.group(master_key).await?)
 }
@@ -4677,7 +4718,7 @@ async fn is_blocked_sender<S: Store>(
         .is_some_and(|contact| contact.blocked))
 }
 
-async fn group_by_master_key<S: Store>(
+pub(super) async fn group_by_master_key<S: Store>(
     store: &S,
     master_key: Option<&[u8]>,
 ) -> Result<Option<Group>, S::ContentsStoreError> {
@@ -4688,7 +4729,7 @@ async fn group_by_master_key<S: Store>(
     store.group(master_key).await
 }
 
-async fn group_by_id<S: Store>(
+pub(super) async fn group_by_id<S: Store>(
     store: &S,
     id: &[u8],
 ) -> Result<Option<Group>, S::ContentsStoreError> {
@@ -4776,7 +4817,7 @@ async fn save_message<S: Store>(
             }
 
             // Note: The expire timer fields of data messages are only for contacts.
-            // Expire timers are handled for groups via upsert_group due to a revision change.
+            // A group's timer is part of the group, which its messages keep up to date.
             if let Thread::Contact(_) = thread {
                 let version = data_message.expire_timer_version.unwrap_or(1);
                 store
