@@ -631,6 +631,7 @@ async fn receive<S: Store>(
                 }
             }
             Received::Contacts { .. } => println!("got contacts synchronization"),
+            Received::ChatNotices(notices) => println!("changed on another device: {notices:?}"),
             Received::Content(content) => {
                 process_incoming_message(
                     &mut manager,
@@ -1042,7 +1043,7 @@ async fn run<S: Store>(subcommand: Cmd, store: S) -> anyhow::Result<()> {
                             println!("got contacts! thank you, come again.");
                             return true;
                         }
-                        Received::Content(_) => print!("."),
+                        Received::Content(_) | Received::ChatNotices(_) => print!("."),
                         Received::DecryptionError { .. } => {
                             println!("failed to receive a message from a contact")
                         }
