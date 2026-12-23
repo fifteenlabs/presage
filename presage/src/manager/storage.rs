@@ -40,10 +40,11 @@ use crate::model::contacts::Contact;
 use crate::model::groups::Group;
 use crate::storage_record::{
     account_profile_key, chat_folder_unknown_fields, contact_archived, contact_blocked,
-    contact_muted_until, encode_chat_folder_record, group_archived, group_muted_until,
-    set_account_note_to_self_archived, set_account_pinned_conversations, set_account_profile,
-    set_contact_archived, set_contact_blocked, set_contact_muted_until, set_group_archived,
-    set_group_muted_until, set_sticker_pack_state, sticker_pack_state, StorageRecordEditError,
+    contact_muted_until, contact_whitelisted, encode_chat_folder_record, group_archived,
+    group_muted_until, set_account_note_to_self_archived, set_account_pinned_conversations,
+    set_account_profile, set_contact_archived, set_contact_blocked, set_contact_muted_until,
+    set_contact_whitelisted, set_group_archived, set_group_muted_until, set_sticker_pack_state,
+    sticker_pack_state, StorageRecordEditError,
 };
 use crate::store::{
     StickerPackRecordState, StorageRecordIdentity, StorageRecordKey, StorageSyncCursor, Store,
@@ -93,6 +94,22 @@ impl<S: Store> Manager<S, Registered> {
     /// Best-effort by design: what changed is already written, so a failure
     /// here costs propagation delay, not correctness.
     pub(super) async fn notify_fetch_latest(&mut self, kind: sync_message::fetch_latest::Type) {
+        self.send_best_effort_sync(
+            SyncContent::FetchLatest(sync_message::FetchLatest {
+                r#type: Some(kind.into()),
+            }),
+            kind,
+        )
+        .await
+    }
+
+    /// Send our other devices a sync message whose loss costs only propagation
+    /// delay: a failure is logged as `kind`, never returned.
+    pub(super) async fn send_best_effort_sync(
+        &mut self,
+        content: SyncContent,
+        kind: impl std::fmt::Debug,
+    ) {
         let mut sender = match self.new_message_sender().await {
             Ok(sender) => sender,
             Err(e) => {
@@ -101,15 +118,11 @@ impl<S: Store> Manager<S, Registered> {
             }
         };
 
-        if let Err(e) = sender
-            .send_sync_message(SyncMessage {
-                content: Some(SyncContent::FetchLatest(sync_message::FetchLatest {
-                    r#type: Some(kind.into()),
-                })),
-                ..SyncMessage::with_padding(&mut rand::rng())
-            })
-            .await
-        {
+        let message = SyncMessage {
+            content: Some(content),
+            ..SyncMessage::with_padding(&mut rand::rng())
+        };
+        if let Err(e) = sender.send_sync_message(message).await {
             warn!(%e, ?kind, "notifying other devices failed");
         }
     }
@@ -1203,12 +1216,17 @@ pub(super) fn merge_contact_from_snapshot(
     }
     let PendingPublish {
         blocked,
+        whitelisted,
         muted,
         archived,
     } = pending;
     if blocked && contact.blocked != existing.blocked {
         contact.blocked = existing.blocked;
         preserved.push("blocked");
+    }
+    if whitelisted && contact.whitelisted != existing.whitelisted {
+        contact.whitelisted = existing.whitelisted;
+        preserved.push("whitelisted");
     }
     if muted && contact.muted_until_timestamp != existing.muted_until_timestamp {
         contact.muted_until_timestamp = existing.muted_until_timestamp;
@@ -1235,6 +1253,7 @@ pub(super) fn merge_contact_from_snapshot(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingPublish {
     pub blocked: bool,
+    pub whitelisted: bool,
     pub muted: bool,
     pub archived: bool,
 }
@@ -1242,6 +1261,7 @@ pub(super) struct PendingPublish {
 impl PendingPublish {
     const ALL: Self = Self {
         blocked: true,
+        whitelisted: true,
         muted: true,
         archived: true,
     };
@@ -1251,6 +1271,7 @@ impl PendingPublish {
     fn diff(record: &[u8], local: &Contact) -> Result<Self, StorageRecordEditError> {
         Ok(Self {
             blocked: contact_blocked(record)? != local.blocked,
+            whitelisted: contact_whitelisted(record)? != local.whitelisted,
             muted: contact_muted_until(record)? != local.muted_until_timestamp,
             archived: contact_archived(record)? != local.archived,
         })
@@ -1260,6 +1281,7 @@ impl PendingPublish {
     fn between(a: &Contact, b: &Contact) -> Self {
         Self {
             blocked: a.blocked != b.blocked,
+            whitelisted: a.whitelisted != b.whitelisted,
             muted: a.muted_until_timestamp != b.muted_until_timestamp,
             archived: a.archived != b.archived,
         }
@@ -1273,12 +1295,16 @@ impl PendingPublish {
     fn apply(self, record: &[u8], local: &Contact) -> Result<Vec<u8>, StorageRecordEditError> {
         let Self {
             blocked,
+            whitelisted,
             muted,
             archived,
         } = self;
         let mut edited = record.to_vec();
         if blocked {
             edited = set_contact_blocked(&edited, local.blocked)?;
+        }
+        if whitelisted {
+            edited = set_contact_whitelisted(&edited, local.whitelisted)?;
         }
         if muted {
             edited = set_contact_muted_until(&edited, local.muted_until_timestamp)?;
@@ -2446,6 +2472,27 @@ mod tests {
         assert!(preserved.contains(&"blocked"));
     }
 
+    #[test]
+    fn a_pending_profile_sharing_change_survives_the_record_it_replaces() {
+        let mut local = stored_contact();
+        local.whitelisted = false;
+
+        let mut incoming = empty_record_contact();
+        incoming.whitelisted = true;
+
+        let preserved = merge_contact_from_snapshot(
+            &mut incoming,
+            local,
+            PendingPublish {
+                whitelisted: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(!incoming.whitelisted);
+        assert!(preserved.contains(&"whitelisted"));
+    }
+
     /// Without a pending change the remote value is authoritative, so a block or
     /// unblock made on another device still lands here.
     #[test]
@@ -2683,6 +2730,7 @@ mod tests {
         .encode_to_vec();
         let mut local = stored_contact();
         local.blocked = true;
+        local.whitelisted = true;
         local.muted_until_timestamp = i64::MAX as u64;
         local.archived = true;
 

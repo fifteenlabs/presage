@@ -2,6 +2,7 @@
 
 mod account_settings;
 mod chat_folders;
+mod chat_responses;
 mod confirmation;
 mod linking;
 mod registered;
@@ -10,6 +11,7 @@ mod storage;
 
 use std::fmt;
 
+pub use self::chat_responses::{ChatNotice, ChatNotices};
 pub use self::confirmation::Confirmation;
 pub use self::linking::Linking;
 pub use self::registered::{
