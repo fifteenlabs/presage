@@ -85,7 +85,7 @@ use crate::model::profile::{AvatarEdit, ProfileEdit};
 use crate::serde::serde_profile_key;
 // Imported by name because `storage_record` in this module already refers to
 // the protobuf module of the same name.
-use super::chat_responses::{apply_chat_response, group_id};
+use super::chat_responses::{apply_chat_response, group_id, respond, Standing};
 use super::storage::{
     contact_profile_key, is_sticker_pack_pointer, merge_contact_from_snapshot,
     pending_publish_intent,
@@ -1558,8 +1558,6 @@ impl<S: Store> Manager<S, Registered> {
                                                             }
                                                         });
                                                     }
-                                                    // The requester unblocks whatever the answer
-                                                    // leaves out, so a partial one is worse than none.
                                                     Err(error) => {
                                                         warn!(%error, "could not read the blocked list; not answering the request");
                                                     }
@@ -2074,34 +2072,17 @@ impl<S: Store> Manager<S, Registered> {
         } else {
             MessageRequestResponseType::Accept
         };
-        self.respond_to_chat(service_id, blocked, response).await
-    }
-
-    /// [`set_blocked`](Self::set_blocked) for a sender reported as spam: our
-    /// other devices show the report as well as the block. The report itself is
-    /// [`report_spam`](Self::report_spam).
-    pub async fn block_as_spam(&mut self, service_id: ServiceId) -> Result<(), Error<S::Error>> {
-        self.respond_to_chat(service_id, true, MessageRequestResponseType::BlockAndSpam)
-            .await
-    }
-
-    /// Show our other devices that a sender was reported as spam without being
-    /// blocked. Nothing else changes: the chat keeps its state, as on
-    /// Signal-Desktop. Best effort, as no storage record carries a report.
-    pub async fn sync_spam_report(&mut self, service_id: ServiceId) {
-        self.sync_chat_response(service_id, MessageRequestResponseType::Spam)
-            .await
+        self.respond_to_chat(service_id, response).await
     }
 
     async fn respond_to_chat(
         &mut self,
         service_id: ServiceId,
-        blocked: bool,
         response: MessageRequestResponseType,
     ) -> Result<(), Error<S::Error>> {
         self.edit_contact_for_publish(&service_id, |contact| {
-            contact.blocked = blocked;
-            contact.whitelisted = !blocked;
+            let (next, _) = respond(Standing::of(contact), response, false);
+            next.apply_to(contact);
         })
         .await?;
         self.sync_chat_response(service_id, response).await;
@@ -2304,16 +2285,29 @@ impl<S: Store> Manager<S, Registered> {
     /// Report a received message as spam to the Signal servers. `server_guid`
     /// identifies the offending message and `token` is its `report_spam_token`
     /// from the envelope, if any (see [`Metadata`]).
+    ///
+    /// With `also_block` the sender is then blocked as by
+    /// [`set_blocked`](Self::set_blocked); without it the chat keeps its state,
+    /// as on Signal-Desktop. Either way our other devices show the report, best
+    /// effort, as no storage record carries one.
     pub async fn report_spam(
-        &self,
+        &mut self,
         sender: ServiceId,
         server_guid: Uuid,
         token: Option<Vec<u8>>,
+        also_block: bool,
     ) -> Result<(), Error<S::Error>> {
         self.identified_push_service()
             .report_spam(&sender, server_guid, token)
             .await?;
-        Ok(())
+        if also_block {
+            self.respond_to_chat(sender, MessageRequestResponseType::BlockAndSpam)
+                .await
+        } else {
+            self.sync_chat_response(sender, MessageRequestResponseType::Spam)
+                .await;
+            Ok(())
+        }
     }
 
     /// Uploads one attachment prior to linking them in a message.
@@ -4411,9 +4405,7 @@ fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes,
         }
         ContentBody::StoryMessage(story) => story.group = Some(context()),
         ContentBody::TypingMessage(typing) => {
-            let params =
-                GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key));
-            typing.group_id = Some(params.get_group_identifier().to_vec());
+            typing.group_id = Some(group_id(*master_key));
         }
         _ => {}
     }
