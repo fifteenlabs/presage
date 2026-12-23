@@ -20,8 +20,9 @@ use libsignal_service::{
     content::{CallMessage, Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{
-        decrypt_group, AccessControl, AccessRequired, CredentialsCache, CredentialsCacheError,
-        GroupMemberCandidate, GroupOperations, GroupsManager, Role, Timer,
+        decrypt_group, decrypt_group_context_changes, AccessControl, AccessRequired, BannedMember,
+        CredentialsCache, CredentialsCacheError, GroupChange, GroupMemberCandidate,
+        GroupOperations, GroupsManager, Role, Timer,
     },
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
@@ -808,11 +809,17 @@ impl<S: Store> Manager<S, Registered> {
     /// rest are invited, and join when they accept. Ids that are already in the
     /// group, and this account's own, are dropped rather than sent — the server
     /// refuses a change that re-adds a member. It also refuses to add anyone still
-    /// banned, so an add lifts their ban in the same change, as Signal-Android and
-    /// Signal-Desktop do. Everything else `update_group` says
-    /// about revisions, conflicts and telling the members holds here too; the
-    /// returned context must reach the invitees as well, which
-    /// `send_message_to_group` now does.
+    /// banned, so an add lifts their ban in the same change. Removing a member bans
+    /// them, so they can't come back through the group link; withdrawing an
+    /// invitation doesn't. Signal-Android and Signal-Desktop do the same.
+    ///
+    /// Someone already gone from the server's copy is neither removed nor banned.
+    /// If that leaves nothing to change, the returned context carries no change,
+    /// only the group's current revision.
+    ///
+    /// Everything else `update_group` says about revisions, conflicts and telling
+    /// the members holds here too; the returned context must reach the invitees as
+    /// well, which `send_message_to_group` now does.
     pub async fn update_group_members(
         &mut self,
         master_key_bytes: &GroupMasterKeyBytes,
@@ -837,7 +844,7 @@ impl<S: Store> Manager<S, Registered> {
             .zkgroup_server_public_params;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let (candidates, base) = if update.add.is_empty() {
+        let (candidates, base) = if update.add.is_empty() && update.remove.is_empty() {
             (Vec::new(), GroupBase::stored(&local))
         } else {
             // Only the server's copy says who is banned.
@@ -849,7 +856,7 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
             (candidates, GroupBase::server(&server))
         };
-        let context = self
+        let applied = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
@@ -865,10 +872,23 @@ impl<S: Store> Manager<S, Registered> {
                     )
                 },
             )
-            .await?;
+            .await;
+        let context = match applied {
+            Ok(context) => Some(context),
+            Err(Error::EmptyGroupMembersUpdate) => None,
+            Err(error) => return Err(error),
+        };
         self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
             .await?;
-        Ok(context)
+        if let Some(context) = context {
+            return Ok(context);
+        }
+        let revision = self.stored_group(master_key_bytes).await?.revision;
+        Ok(GroupContextV2 {
+            master_key: Some(master_key_bytes.to_vec()),
+            revision: Some(revision),
+            group_change: None,
+        })
     }
 
     /// Leave a group, promoting `promote_to_admin` on the way out.
@@ -2375,7 +2395,7 @@ impl<S: Store> Manager<S, Registered> {
         let self_id = ServiceId::from(self_aci);
         // Invitees rarely have a profile key on file, so they get an identified send.
         let mut recipients = Vec::new();
-        for service_id in group_recipients(&group, self_id, carries_group_change(&content_body)) {
+        for service_id in group_recipients(&group, self_id, signed_group_change(&content_body)) {
             let unidentified_access =
                 self.store
                     .profile_key(&service_id)
@@ -2411,10 +2431,11 @@ impl<S: Store> Manager<S, Registered> {
                     debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
                     None
                 }
-                // An invitee we could not reach still has the invitation on the
-                // group server; the members' delivery is what the caller is owed.
-                Err(error) if group.is_pending(service_id) => {
-                    debug!(%error, service_id = %service_id.service_id_string(), "could not deliver to an invitee");
+                // The group server still has the change for an invitee or a removed
+                // member we could not reach; the members' delivery is what the caller
+                // is owed.
+                Err(error) if !service_id.aci().is_some_and(|aci| group.is_member(aci)) => {
+                    debug!(%error, service_id = %service_id.service_id_string(), "could not deliver to someone who isn't a member");
                     None
                 }
                 Err(error) => Some(error),
@@ -3928,17 +3949,23 @@ async fn fetch_group<E: std::error::Error>(
     Ok(decrypt_group(master_key_bytes, encrypted)?)
 }
 
+/// How many bans a group keeps: Signal-Android's default for the group size limit,
+/// which it and Signal-Desktop also use for bans.
+const MAX_BANNED_MEMBERS: usize = 1001;
+
 /// The copy of a group a change is built against.
 struct GroupBase {
     revision: u32,
+    members: Vec<Aci>,
     /// Empty for a stored group, which doesn't keep them.
-    banned: Vec<ServiceId>,
+    banned: Vec<BannedMember>,
 }
 
 impl GroupBase {
     fn stored(group: &Group) -> Self {
         Self {
             revision: group.revision,
+            members: group.members.iter().map(|m| m.aci).collect(),
             banned: Vec::new(),
         }
     }
@@ -3946,8 +3973,13 @@ impl GroupBase {
     fn server(group: &libsignal_service::groups_v2::Group) -> Self {
         Self {
             revision: group.version,
-            banned: group.members_banned.iter().map(|m| m.user_id).collect(),
+            members: group.members.iter().map(|m| m.aci).collect(),
+            banned: group.members_banned.clone(),
         }
+    }
+
+    fn is_banned(&self, service_id: ServiceId) -> bool {
+        self.banned.iter().any(|m| m.user_id == service_id)
     }
 
     fn next_version(&self) -> u32 {
@@ -3999,6 +4031,38 @@ fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
     })
 }
 
+/// Who a membership change bans, and whose ban it lifts: everyone it adds, and
+/// the oldest bans when the new ones don't fit.
+fn ban_changes(
+    base: &GroupBase,
+    self_aci: Aci,
+    candidates: &[GroupMemberCandidate],
+    removed: &[Aci],
+) -> (Vec<ServiceId>, Vec<ServiceId>) {
+    let to_ban: Vec<_> = removed
+        .iter()
+        .filter(|aci| **aci != self_aci)
+        .map(|aci| ServiceId::from(*aci))
+        .filter(|id| !base.is_banned(*id))
+        .collect();
+    let mut to_unban: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.service_id)
+        .filter(|id| base.is_banned(*id))
+        .collect();
+    if !to_ban.is_empty() {
+        let mut kept: Vec<_> = base
+            .banned
+            .iter()
+            .filter(|m| !to_unban.contains(&m.user_id))
+            .collect();
+        kept.sort_by_key(|m| m.timestamp);
+        let excess = (kept.len() + to_ban.len()).saturating_sub(MAX_BANNED_MEMBERS);
+        to_unban.extend(kept.iter().take(excess).map(|m| m.user_id));
+    }
+    (to_ban, to_unban)
+}
+
 fn group_members_actions<E: std::error::Error>(
     operations: &GroupOperations,
     self_aci: Aci,
@@ -4007,16 +4071,12 @@ fn group_members_actions<E: std::error::Error>(
     server_public_params: &ServerPublicParams,
     base: &GroupBase,
 ) -> Result<group_change::Actions, Error<E>> {
-    let mut actions = group_change::Actions {
+    let unchanged = group_change::Actions {
         version: base.next_version(),
         ..Default::default()
     };
+    let mut actions = unchanged.clone();
     for candidate in candidates {
-        if base.banned.contains(&candidate.service_id) {
-            actions
-                .delete_members_banned
-                .push(operations.build_delete_banned_member_action(candidate.service_id)?);
-        }
         match &candidate.credential {
             Some(credential) => {
                 actions
@@ -4036,10 +4096,27 @@ fn group_members_actions<E: std::error::Error>(
             ),
         }
     }
-    for aci in &update.remove {
+    let removed: Vec<_> = update
+        .remove
+        .iter()
+        .copied()
+        .filter(|aci| base.members.contains(aci))
+        .collect();
+    for aci in &removed {
         actions
             .delete_members
             .push(operations.build_remove_member_action(*aci)?);
+    }
+    let (to_ban, to_unban) = ban_changes(base, self_aci, candidates, &removed);
+    for service_id in to_ban {
+        actions
+            .add_members_banned
+            .push(operations.build_add_banned_member_action(service_id)?);
+    }
+    for service_id in to_unban {
+        actions
+            .delete_members_banned
+            .push(operations.build_delete_banned_member_action(service_id)?);
     }
     for service_id in &update.remove_pending {
         actions
@@ -4055,6 +4132,9 @@ fn group_members_actions<E: std::error::Error>(
         actions
             .modify_member_roles
             .push(operations.build_modify_member_role_action(*aci, Role::Default)?);
+    }
+    if actions == unchanged {
+        return Err(Error::EmptyGroupMembersUpdate);
     }
     Ok(actions)
 }
@@ -4427,38 +4507,63 @@ fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes,
     }
 }
 
-/// Whether a group message carries a signed group change, the only group
-/// message pending invitees receive.
-fn carries_group_change(body: &ContentBody) -> bool {
-    matches!(
-        body,
-        ContentBody::DataMessage(DataMessage {
-            group_v2: Some(GroupContextV2 {
-                group_change: Some(_),
-                ..
-            }),
-            ..
-        })
-    )
+/// The context of a group message that carries a signed group change, the only
+/// group message that goes to people who aren't members.
+fn signed_group_change(body: &ContentBody) -> Option<&GroupContextV2> {
+    match body {
+        ContentBody::DataMessage(message) => message
+            .group_v2
+            .as_ref()
+            .filter(|context| context.group_change.is_some()),
+        _ => None,
+    }
 }
 
-/// Who a group message goes to: every member but us, and the pending
-/// invitees too when the message is a group change, since the change that
-/// invited them is how they learn of the invitation and read the master key.
-/// Signal-Android and Desktop send ordinary group messages to full members
-/// only.
-fn group_recipients(group: &Group, self_id: ServiceId, invitees: bool) -> Vec<ServiceId> {
-    let invitees = invitees
-        .then_some(&group.pending_members)
-        .into_iter()
-        .flatten()
-        .map(|pending| pending.service_id());
-    group
+/// Who a group message goes to: every member but us. A group change also goes to
+/// the pending invitees, who learn of the invitation and read the master key from
+/// it, and to everyone it removes, who would otherwise still think they are in the
+/// group. Signal-Android and Signal-Desktop do the same.
+fn group_recipients(
+    group: &Group,
+    self_id: ServiceId,
+    change: Option<&GroupContextV2>,
+) -> Vec<ServiceId> {
+    let mut recipients: Vec<_> = group
         .members
         .iter()
         .map(|member| ServiceId::from(member.aci))
-        .chain(invitees)
-        .filter(|id| *id != self_id)
+        .collect();
+    if let Some(change) = change {
+        recipients.extend(group.pending_members.iter().map(|p| p.service_id()));
+        for removed in removed_by(change) {
+            if !recipients.contains(&removed) {
+                recipients.push(removed);
+            }
+        }
+    }
+    recipients.retain(|id| *id != self_id);
+    recipients
+}
+
+/// The members, invitees and people asking to join that a group change removes.
+fn removed_by(change: &GroupContextV2) -> Vec<ServiceId> {
+    let changes = match decrypt_group_context_changes(change) {
+        Ok(changes) => changes,
+        Err(error) => {
+            warn!(%error, "can't read who a group change removes, so they won't be told");
+            None
+        }
+    };
+    changes
+        .into_iter()
+        .flat_map(|changes| changes.changes)
+        .filter_map(|change| match change {
+            GroupChange::DeleteMember(aci) | GroupChange::DeleteRequestingMember(aci) => {
+                Some(aci.into())
+            }
+            GroupChange::DeletePendingMember(id) => Some(id),
+            _ => None,
+        })
         .collect()
 }
 
@@ -5207,6 +5312,7 @@ mod tests {
             &params,
             &GroupBase {
                 revision: 4,
+                members: vec![me, removed, promoted],
                 banned: vec![],
             },
         )
@@ -5217,11 +5323,102 @@ mod tests {
         assert_eq!(actions.add_members_pending_profile_key.len(), 1);
         assert!(actions.delete_members_banned.is_empty());
         assert_eq!(actions.delete_members.len(), 1);
+        assert_eq!(
+            actions.add_members_banned,
+            vec![operations
+                .build_add_banned_member_action(removed.into())
+                .unwrap()]
+        );
         assert_eq!(actions.modify_member_roles.len(), 1);
         assert_eq!(
             actions.modify_member_roles[0].role,
             i32::from(Role::Administrator)
         );
+    }
+
+    fn banned(user_id: ServiceId, timestamp: u64) -> BannedMember {
+        BannedMember { user_id, timestamp }
+    }
+
+    #[test]
+    fn removing_a_member_bans_them_once_and_never_bans_us() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let already_banned = Aci::from(Uuid::from_u128(3));
+        let base = GroupBase {
+            revision: 4,
+            members: vec![],
+            banned: vec![banned(already_banned.into(), 0)],
+        };
+
+        let (to_ban, to_unban) = ban_changes(&base, me, &[], &[me, removed, already_banned]);
+
+        assert_eq!(to_ban, vec![ServiceId::from(removed)]);
+        assert!(to_unban.is_empty());
+    }
+
+    #[test]
+    fn a_member_already_gone_is_neither_removed_nor_banned() {
+        let operations = operations();
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let gone = Aci::from(Uuid::from_u128(3));
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+        let base = GroupBase {
+            revision: 4,
+            members: vec![me, removed],
+            banned: vec![],
+        };
+        let removing = |remove| {
+            group_members_actions::<std::io::Error>(
+                &operations,
+                me,
+                &[],
+                &GroupMembersUpdate {
+                    remove,
+                    ..Default::default()
+                },
+                &params,
+                &base,
+            )
+        };
+
+        let actions = removing(vec![removed, gone]).unwrap();
+        assert_eq!(
+            actions.delete_members,
+            vec![operations.build_remove_member_action(removed).unwrap()]
+        );
+        assert_eq!(actions.add_members_banned.len(), 1);
+
+        assert!(matches!(
+            removing(vec![gone]),
+            Err(Error::EmptyGroupMembersUpdate)
+        ));
+    }
+
+    #[test]
+    fn a_ban_that_does_not_fit_lifts_the_oldest() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let id = |n: usize| ServiceId::from(Aci::from(Uuid::from_u128(n as u128 + 10)));
+        // Newest first, so the order they come in isn't what picks the oldest.
+        let mut base = GroupBase {
+            revision: 4,
+            members: vec![],
+            banned: (0..MAX_BANNED_MEMBERS)
+                .rev()
+                .map(|n| banned(id(n), n as u64))
+                .collect(),
+        };
+
+        let (to_ban, to_unban) = ban_changes(&base, me, &[], &[removed]);
+        assert_eq!(to_ban, vec![ServiceId::from(removed)]);
+        assert_eq!(to_unban, vec![id(0)]);
+
+        base.banned.pop();
+        let (_, to_unban) = ban_changes(&base, me, &[], &[removed]);
+        assert!(to_unban.is_empty());
     }
 
     #[test]
@@ -5233,7 +5430,8 @@ mod tests {
         let still_banned = ServiceId::from(Aci::from(Uuid::from_u128(4)));
         let base = GroupBase {
             revision: 4,
-            banned: vec![removed, still_banned],
+            members: vec![me],
+            banned: vec![banned(removed, 0), banned(still_banned, 0)],
         };
         let candidates = [removed, newcomer].map(|service_id| GroupMemberCandidate {
             service_id,
@@ -5721,31 +5919,73 @@ mod tests {
                 timestamp: 0,
             }];
             let own = ServiceId::from(own);
+            let change = ContentBody::DataMessage(DataMessage {
+                group_v2: Some(GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(6),
+                    group_change: Some(vec![]),
+                }),
+                ..Default::default()
+            });
 
             assert_eq!(
-                group_recipients(&group, own, false),
+                group_recipients(&group, own, None),
                 vec![ServiceId::from(member_aci)]
             );
             assert_eq!(
-                group_recipients(&group, own, true),
+                group_recipients(&group, own, signed_group_change(&change)),
                 vec![
                     ServiceId::from(member_aci),
                     ServiceId::from(Aci::from(invitee))
                 ]
             );
+            assert!(
+                signed_group_change(&ContentBody::DataMessage(DataMessage::default())).is_none()
+            );
+        }
 
-            let change = ContentBody::DataMessage(DataMessage {
-                group_v2: Some(GroupContextV2 {
-                    master_key: Some(GROUP.to_vec()),
-                    revision: Some(6),
-                    group_change: Some(vec![1]),
-                }),
+        #[test]
+        fn a_group_change_reaches_everyone_it_removes_once() {
+            let [me, member_aci, removed, asked, readded] =
+                [1, 2, 3, 4, 5].map(|id| Aci::from(Uuid::from_u128(id)));
+            let invitee = ServiceId::from(Aci::from(Uuid::from_u128(6)));
+            let group = group_with(
+                [me, member_aci, readded]
+                    .map(|aci| member(aci, Role::Default))
+                    .to_vec(),
+            );
+            let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
+                GroupMasterKey::new(GROUP),
+            ));
+            let actions = group_change::Actions {
+                delete_members: [me, removed, readded]
+                    .map(|aci| operations.build_remove_member_action(aci).unwrap())
+                    .to_vec(),
+                delete_members_pending_profile_key: vec![operations
+                    .build_remove_pending_member_action(invitee)
+                    .unwrap()],
+                delete_members_pending_admin_approval: vec![operations
+                    .build_remove_requesting_member_action(asked)
+                    .unwrap()],
                 ..Default::default()
-            });
-            assert!(carries_group_change(&change));
-            assert!(!carries_group_change(&ContentBody::DataMessage(
-                DataMessage::default()
-            )));
+            };
+            let change = GroupContextV2 {
+                master_key: Some(GROUP.to_vec()),
+                revision: Some(6),
+                group_change: Some(
+                    operations
+                        .encrypt_group_change(me, actions)
+                        .unwrap()
+                        .encode_to_vec(),
+                ),
+            };
+
+            let recipients = group_recipients(&group, me.into(), Some(&change));
+            assert_eq!(recipients.len(), 5);
+            for id in [member_aci, readded, removed, asked].map(ServiceId::from) {
+                assert!(recipients.contains(&id));
+            }
+            assert!(recipients.contains(&invitee));
         }
 
         #[test]
