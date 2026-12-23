@@ -96,50 +96,49 @@ pub fn restore_chat_timer(
     changed
 }
 
-/// Converts a backup `FilePointer` (CDN-hosted attachment) to a wire-format `AttachmentPointer`.
-/// Returns `None` if no transit CDN location is available (local-only backup attachment).
+/// Converts a backup `FilePointer` to a wire-format `AttachmentPointer`. One the backup gives no
+/// transit CDN location for keeps its metadata but has no `attachment_identifier`, which is how a
+/// reader tells that it can't be downloaded.
 fn file_pointer_to_attachment_pointer(
     fp: &backup::FilePointer,
     flags: Option<u32>,
-) -> Option<AttachmentPointer> {
-    let locator = fp.locator_info.as_ref()?;
-    let cdn_key = locator.transit_cdn_key.clone()?;
-
-    let digest = match &locator.integrity_check {
-        Some(IntegrityCheck::EncryptedDigest(d)) => Some(d.clone()),
-        Some(IntegrityCheck::PlaintextHash(_)) | None => None,
-    };
-
-    let key = if locator.key.is_empty() {
-        None
-    } else {
-        Some(locator.key.clone())
-    };
-
-    Some(AttachmentPointer {
-        attachment_identifier: Some(AttachmentIdentifier::CdnKey(cdn_key)),
-        cdn_number: locator.transit_cdn_number,
+) -> AttachmentPointer {
+    let metadata = AttachmentPointer {
         content_type: fp.content_type.clone(),
-        key,
-        size: Some(locator.size),
-        digest,
+        size: fp.locator_info.as_ref().map(|locator| locator.size),
         file_name: fp.file_name.clone(),
         flags,
         width: fp.width,
         height: fp.height,
         caption: fp.caption.clone(),
         blur_hash: fp.blur_hash.clone(),
+        ..Default::default()
+    };
+    let Some(locator) = &fp.locator_info else {
+        return metadata;
+    };
+    let Some(cdn_key) = locator.transit_cdn_key.as_deref().and_then(non_empty) else {
+        return metadata;
+    };
+
+    AttachmentPointer {
+        attachment_identifier: Some(AttachmentIdentifier::CdnKey(cdn_key)),
+        cdn_number: locator.transit_cdn_number,
+        key: (!locator.key.is_empty()).then(|| locator.key.clone()),
+        digest: match &locator.integrity_check {
+            Some(IntegrityCheck::EncryptedDigest(d)) => Some(d.clone()),
+            Some(IntegrityCheck::PlaintextHash(_)) | None => None,
+        },
         upload_timestamp: locator.transit_tier_upload_timestamp,
         incremental_mac: fp.incremental_mac.clone(),
         chunk_size: fp.incremental_mac_chunk_size,
-        ..Default::default()
-    })
+        ..metadata
+    }
 }
 
 /// Converts a `MessageAttachment` to a wire-format `AttachmentPointer`, mapping backup flag
 /// values to their wire equivalents (they differ — e.g. backup Gif = 3, wire Gif = 8).
-fn message_attachment_to_pointer(ma: &backup::MessageAttachment) -> Option<AttachmentPointer> {
-    let fp = ma.pointer.as_ref()?;
+fn message_attachment_to_pointer(ma: &backup::MessageAttachment) -> AttachmentPointer {
     // Backup Gif = 3, wire Gif = 8 — values differ, so we map explicitly.
     let flags = match AttachmentFlag::try_from(ma.flag).unwrap_or(AttachmentFlag::None) {
         AttachmentFlag::None => None,
@@ -147,7 +146,17 @@ fn message_attachment_to_pointer(ma: &backup::MessageAttachment) -> Option<Attac
         AttachmentFlag::Borderless => Some(AttachPointerFlags::Borderless as u32),
         AttachmentFlag::Gif => Some(AttachPointerFlags::Gif as u32),
     };
-    file_pointer_to_attachment_pointer(fp, flags)
+    let pointer = match ma.pointer.as_ref() {
+        Some(fp) => file_pointer_to_attachment_pointer(fp, flags),
+        None => AttachmentPointer {
+            flags,
+            ..Default::default()
+        },
+    };
+    AttachmentPointer {
+        client_uuid: ma.client_uuid.clone(),
+        ..pointer
+    }
 }
 
 /// Converts a backup `Text`'s body ranges — @-mentions and text styles — to their
@@ -207,8 +216,7 @@ fn backup_quote_to_dm_quote(
     })
 }
 
-/// Converts a backup `LinkPreview` to a wire-format `Preview`, resolving the thumbnail image
-/// via `file_pointer_to_attachment_pointer` (returns `None` image if not CDN-hosted).
+/// Converts a backup `LinkPreview` to a wire-format `Preview`.
 fn backup_link_preview_to_preview(lp: &backup::LinkPreview) -> Preview {
     Preview {
         url: Some(lp.url.clone()),
@@ -216,7 +224,7 @@ fn backup_link_preview_to_preview(lp: &backup::LinkPreview) -> Preview {
         image: lp
             .image
             .as_ref()
-            .and_then(|fp| file_pointer_to_attachment_pointer(fp, None)),
+            .map(|fp| file_pointer_to_attachment_pointer(fp, None)),
         description: lp.description.clone(),
         date: lp.date,
     }
@@ -231,7 +239,7 @@ fn backup_sticker_to_dm_sticker(s: &backup::Sticker) -> data_message::Sticker {
         data: s
             .data
             .as_ref()
-            .and_then(|fp| file_pointer_to_attachment_pointer(fp, None)),
+            .map(|fp| file_pointer_to_attachment_pointer(fp, None)),
         emoji: s.emoji.clone(),
     }
 }
@@ -703,9 +711,7 @@ pub struct BackupMessageState {
 }
 
 /// The primary exports a view-once's attachment only while it is unopened, so
-/// one without an attachment in the archive was opened. This reads the
-/// archive, not the converted pointer: an unopened attachment the importer
-/// cannot fetch converts to no pointer either.
+/// one without an attachment in the archive was opened.
 fn opened_view_once(item: &ChatItem) -> bool {
     matches!(&item.item, Some(Item::ViewOnceMessage(vo)) if vo.attachment.is_none())
 }
@@ -1054,7 +1060,7 @@ fn standard_data_message(
         attachments: sm
             .attachments
             .iter()
-            .filter_map(message_attachment_to_pointer)
+            .map(message_attachment_to_pointer)
             .collect(),
         quote: sm
             .quote
@@ -1187,7 +1193,7 @@ fn view_once_message_to_contents(
         attachments: vo
             .attachment
             .as_ref()
-            .and_then(message_attachment_to_pointer)
+            .map(message_attachment_to_pointer)
             .into_iter()
             .collect(),
         is_view_once: Some(true),
@@ -3298,6 +3304,64 @@ mod tests {
         }
     }
 
+    fn without_transit(mut attachment: backup::MessageAttachment) -> backup::MessageAttachment {
+        let locator = attachment
+            .pointer
+            .as_mut()
+            .and_then(|pointer| pointer.locator_info.as_mut())
+            .expect("a located attachment");
+        locator.transit_cdn_key = None;
+        locator.transit_cdn_number = None;
+        attachment
+    }
+
+    #[test]
+    fn an_attachment_without_a_transit_copy_keeps_its_place_and_metadata() {
+        let mut missing = without_transit(transit_photo("k-2"));
+        missing.flag = AttachmentFlag::Gif as i32;
+        missing.client_uuid = Some(vec![2; 16]);
+        let pointer = missing.pointer.as_mut().expect("a pointer");
+        pointer.file_name = Some("beach.jpg".to_string());
+        pointer.width = Some(640);
+        pointer.height = Some(480);
+        pointer.blur_hash = Some("LEHV6n".to_string());
+        pointer.caption = Some("the beach".to_string());
+        let mut unlocated = transit_photo("k-3");
+        unlocated.pointer.as_mut().expect("a pointer").locator_info = None;
+
+        let mut item = incoming_item();
+        item.item = Some(Item::StandardMessage(backup::StandardMessage {
+            attachments: vec![transit_photo("k-1"), missing, unlocated],
+            ..Default::default()
+        }));
+        let (_, dm) = imported_update(&item);
+
+        let [present, missing, unlocated] = dm.attachments.as_slice() else {
+            panic!("expected all three, got {:?}", dm.attachments);
+        };
+        assert_eq!(
+            present.attachment_identifier,
+            Some(AttachmentIdentifier::CdnKey("k-1".to_string()))
+        );
+        assert_eq!(
+            *missing,
+            AttachmentPointer {
+                content_type: Some("image/jpeg".to_string()),
+                size: Some(1024),
+                file_name: Some("beach.jpg".to_string()),
+                flags: Some(AttachPointerFlags::Gif as u32),
+                width: Some(640),
+                height: Some(480),
+                caption: Some("the beach".to_string()),
+                blur_hash: Some("LEHV6n".to_string()),
+                client_uuid: Some(vec![2; 16]),
+                ..Default::default()
+            }
+        );
+        assert_eq!(unlocated.attachment_identifier, None);
+        assert_eq!(unlocated.content_type.as_deref(), Some("image/jpeg"));
+    }
+
     fn view_once_item(attachment: Option<backup::MessageAttachment>) -> ChatItem {
         let mut item = incoming_item();
         item.item = Some(Item::ViewOnceMessage(backup::ViewOnceMessage {
@@ -3412,20 +3476,10 @@ mod tests {
             "unopened, its photo in the archive"
         );
 
-        let mut unfetchable = transit_photo("k-1");
-        if let Some(locator) = unfetchable
-            .pointer
-            .as_mut()
-            .and_then(|pointer| pointer.locator_info.as_mut())
-        {
-            locator.transit_cdn_key = None;
-        }
-        let unfetchable = view_once_item(Some(unfetchable));
         assert!(
-            imported_update(&unfetchable).1.attachments.is_empty(),
-            "imports without media, like an opened one"
+            !viewed(&view_once_item(Some(without_transit(transit_photo("k-1"))))),
+            "unopened, though its photo can't be downloaded"
         );
-        assert!(!viewed(&unfetchable), "but it is still unopened");
 
         let mut sent = view_once_item(None);
         sent.directional_details = Some(DirectionalDetails::Outgoing(Default::default()));
