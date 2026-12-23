@@ -11,7 +11,7 @@
 //! message carries, from the log, or by comparing the two copies. A change our copy
 //! already had is not shown again, whoever sends it.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use libsignal_service::{
 };
 use rand::{rngs::StdRng, SeedableRng};
 use tokio::{
-    sync::watch,
+    sync::{watch, Notify},
     time::{error::Elapsed, timeout},
 };
 use tracing::{debug, trace, warn};
@@ -67,8 +67,8 @@ const EDIT_WAIT_LIMIT: Duration = Duration::from_secs(20);
 /// A group's newest state may be ahead of those messages: someone who left since would
 /// look like an outsider in what they sent as a member. So what can wait for the end
 /// of the queue does ([`Self::until_read`]). What can't — a refused change log, or an
-/// edit over a connection that had died — marks the group instead, and messages in it are
-/// not judged until the queue is read.
+/// edit that takes someone out over a connection that had died — marks the group instead,
+/// and messages in it are not judged until the queue is read.
 #[derive(Clone, Default)]
 pub(crate) struct QueueProgress(Arc<Shared>);
 
@@ -76,6 +76,12 @@ pub(crate) struct QueueProgress(Arc<Shared>);
 struct Shared {
     phase: watch::Sender<Phase>,
     groups: Mutex<Groups>,
+    /// Held while a stored group moves, so that the receive loop and an edit don't both
+    /// show what they find on the way.
+    moving: tokio::sync::Mutex<()>,
+    /// What edits found others had changed: saved, for the receive loop to yield.
+    found: Mutex<VecDeque<Content>>,
+    found_more: Notify,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,11 +100,8 @@ struct Groups {
     /// too: a connection can be long dead before we notice, and what was sent
     /// meanwhile then comes after a state that is ahead of it.
     ahead: HashSet<GroupMasterKeyBytes>,
-    /// The versions an edit of ours went past without showing what others had changed in
-    /// them. The messages that carry those changes still have to show them.
-    passed: HashSet<(GroupMasterKeyBytes, u32)>,
-    /// The versions whose change a message showed by itself, while the server couldn't be
-    /// asked and our copy stayed behind. The log will list them again.
+    /// The versions whose change a message or an edit of ours showed by itself, while the
+    /// server couldn't be asked and our copy stayed behind. The log will list them again.
     told: HashSet<(GroupMasterKeyBytes, u32)>,
 }
 
@@ -144,6 +147,19 @@ impl QueueProgress {
         timeout(EDIT_WAIT_LIMIT, self.until_read()).await?
     }
 
+    /// [`Self::mark_ahead`] for an edit. Our copy only gets ahead of what a dead
+    /// connection still holds in a way that matters when someone is no longer in it.
+    fn mark_if_someone_left(
+        &self,
+        master_key: GroupMasterKeyBytes,
+        before: Option<&Group>,
+        after: &Group,
+    ) {
+        if before.is_some_and(|before| before.members.iter().any(|m| !after.is_member(m.aci))) {
+            self.mark_ahead(master_key);
+        }
+    }
+
     fn mark_ahead(&self, master_key: GroupMasterKeyBytes) {
         self.groups().ahead.insert(master_key);
     }
@@ -158,17 +174,33 @@ impl QueueProgress {
         matches!(*self.0.phase.borrow(), Phase::Reading(_))
     }
 
-    /// Whether our copy already had `change` when a message brought it, and nothing is
-    /// left to show for it. The version decides, as in Signal-Desktop, so neither a
-    /// restart nor someone sending an old change again makes it show twice.
-    fn is_old(
-        &self,
-        master_key: GroupMasterKeyBytes,
-        stored: Option<&Group>,
-        change: &GroupChanges,
-    ) -> bool {
-        stored.is_some_and(|stored| stored.revision >= change.version)
-            && !self.groups().passed.remove(&(master_key, change.version))
+    /// Waits for whoever is moving a stored group. An edit holds this from the version it
+    /// builds on until its change is stored, as Signal-Desktop runs edits and messages of
+    /// a chat in one queue. It must not wait for the queue to be read meanwhile.
+    pub(crate) async fn moving(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.moving.lock().await
+    }
+
+    pub(super) fn found_by_edit(&self, changes: Vec<Content>) {
+        let mut found = self.0.found.lock().expect("found changes lock poisoned");
+        found.extend(changes);
+        self.0.found_more.notify_one();
+    }
+
+    /// The next change an edit found, for the receive loop to yield. Safe to cancel.
+    pub(crate) async fn next_found(&self) -> Content {
+        loop {
+            let found = self
+                .0
+                .found
+                .lock()
+                .expect("found changes lock poisoned")
+                .pop_front();
+            if let Some(change) = found {
+                return change;
+            }
+            self.0.found_more.notified().await;
+        }
     }
 }
 
@@ -185,6 +217,13 @@ pub(super) fn take_signed_change(
         context.group_change = None;
         None
     })
+}
+
+/// Whether our copy already had `change` when a message brought it. The version decides,
+/// as in Signal-Desktop, so neither a restart nor someone sending an old change again
+/// makes it show twice.
+fn is_old(stored: Option<&Group>, change: &GroupChanges) -> bool {
+    stored.is_some_and(|stored| stored.revision >= change.version)
 }
 
 /// What a received message did to its group.
@@ -273,8 +312,9 @@ pub(super) async fn update_group_of<S: Store>(
     }) else {
         return GroupUpdated::default();
     };
+    let _moving = progress.moving().await;
     let stored = load_group(store, master_key).await;
-    let is_old = change.is_some_and(|change| progress.is_old(master_key, stored.as_ref(), change));
+    let is_old = change.is_some_and(|change| is_old(stored.as_ref(), change));
     // A signed change says for sure that its version exists; the rest is the sender's word.
     let revision = context.revision.max(change.map(|change| change.version));
     let Brought {
@@ -311,9 +351,10 @@ pub(super) async fn update_group_of<S: Store>(
     };
     trace!(?group, "updated group");
     let judged = !group.needs_hydration && !progress.is_ahead(&master_key);
+    let before = content.metadata.client_timestamp.timestamp_millis() as u64;
     GroupUpdated {
         group: judged.then_some(group),
-        missed: missed_as_messages(store, master_key, missed, content, self_aci).await,
+        missed: missed_as_messages(store, master_key, missed, before, self_aci).await,
         nothing_new: (is_old || covers_message) && brings_only_a_change(&content.body),
     }
 }
@@ -332,17 +373,17 @@ fn brings_only_a_change(body: &ContentBody) -> bool {
 
 /// Dresses missed changes as the messages their editors would have sent. Nothing says
 /// when a change was made, so, as in Signal-Desktop, they are dated right
-/// before the message that led to them. A chat holds one message per time and sender,
+/// before the message that led to them, sent at `before`. A chat holds one message per time and sender,
 /// so times already taken are skipped.
 async fn missed_as_messages<S: Store>(
     store: &S,
     master_key: GroupMasterKeyBytes,
     missed: Vec<MissedChange>,
-    before: &Content,
+    before: u64,
     self_aci: Aci,
 ) -> Vec<Content> {
     let thread = Thread::Group(master_key);
-    let mut timestamp = before.metadata.client_timestamp.timestamp_millis() as u64;
+    let mut timestamp = before;
     let mut messages = Vec::with_capacity(missed.len());
     for MissedChange {
         editor,
@@ -618,26 +659,80 @@ pub(super) async fn save_newest<S: Store>(
     save_newer(store, master_key, group).await
 }
 
-/// [`save_newest`] for a group this device just changed, in the version `own`. The changes
-/// others made since our copy are left to the messages that carry them.
-pub(super) async fn save_after_edit<S: Store>(
+/// Brings our copy to `revision` for an edit, before the edit is built on that version,
+/// and returns what others had changed until then, as messages from right before `before`.
+/// As in Signal-Desktop, our own change is then always the next one. The caller holds
+/// [`QueueProgress::moving`].
+pub(super) async fn catch_up_for_edit<S: Store>(
+    store: &S,
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
+    master_key: GroupMasterKeyBytes,
+    revision: u32,
+    before: u64,
+    self_aci: Aci,
+) -> Result<Vec<Content>, Error<S::Error>> {
+    let local = load_group(store, master_key).await;
+    let brought = update_group_to(
+        store,
+        groups_manager,
+        progress,
+        master_key,
+        local.clone(),
+        revision,
+        None,
+        self_aci,
+    )
+    .await?;
+    progress.mark_if_someone_left(master_key, local.as_ref(), &brought.group);
+    Ok(missed_as_messages(store, master_key, brought.missed, before, self_aci).await)
+}
+
+/// Brings our copy past the change this device just made. The change has landed, so a
+/// failure is only logged: an error would invite making the change again, and a later
+/// message brings the copy up. The caller holds [`QueueProgress::moving`].
+pub(super) async fn apply_own_change<S: Store>(
+    store: &S,
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
+    master_key: GroupMasterKeyBytes,
+    change: &GroupChanges,
+    self_aci: Aci,
+) {
+    let local = load_group(store, master_key).await;
+    let applied = update_group_to(
+        store,
+        groups_manager,
+        progress,
+        master_key,
+        local.clone(),
+        change.version,
+        Some(change),
+        self_aci,
+    )
+    .await;
+    match applied {
+        // Nothing can be missed: the change was built on our copy.
+        Ok(Brought { group, .. }) => {
+            progress.mark_if_someone_left(master_key, local.as_ref(), &group)
+        }
+        Err(error) => {
+            warn!(%error, "changed the group but could not update our copy of it");
+            progress.groups().told.insert((master_key, change.version));
+        }
+    }
+}
+
+/// Stores what this account last knew of a group it just left. The caller holds
+/// [`QueueProgress::moving`].
+pub(super) async fn save_left<S: Store>(
     store: &S,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
-    group: Group,
-    own: Option<u32>,
-) -> Result<Group, Error<S::Error>> {
-    let before = load_group(store, master_key).await;
-    let after = group.revision;
-    let saved = save_newest(store, progress, master_key, group).await?;
-    if let Some(before) = before {
-        let passed = (before.revision.saturating_add(1)..=after).filter(|v| Some(*v) != own);
-        progress
-            .groups()
-            .passed
-            .extend(passed.map(|version| (master_key, version)));
-    }
-    Ok(saved)
+    left: Group,
+) -> Result<(), Error<S::Error>> {
+    save_newest(store, progress, master_key, left).await?;
+    Ok(())
 }
 
 /// Stores a group unless a newer one was stored meanwhile, with the settings only this
@@ -1051,28 +1146,42 @@ mod tests {
 
     #[test]
     fn a_change_our_copy_already_had_is_old() {
-        let progress = QueueProgress::default();
         let stored = group(6, &[us(), a()]);
-        let is_old = |version| progress.is_old(KEY, Some(&stored), &removing(version, b()));
-        assert!(is_old(3), "someone sending an old change again");
-        assert!(
-            is_old(6),
-            "a change shown from the log, also after a restart"
-        );
-        assert!(!is_old(7));
-        assert!(
-            !progress.is_old(KEY, None, &removing(3, b())),
-            "a group new to us"
-        );
+        assert!(is_old(Some(&stored), &removing(3, b())), "sent again");
+        assert!(is_old(Some(&stored), &removing(6, b())), "shown already");
+        assert!(!is_old(Some(&stored), &removing(7, b())));
+        assert!(!is_old(None, &removing(3, b())), "a group new to us");
     }
 
     #[test]
-    fn a_change_an_edit_of_ours_went_past_is_shown_once() {
+    fn an_edit_marks_the_group_only_when_someone_is_gone() {
         let progress = QueueProgress::default();
-        let stored = group(6, &[us(), a()]);
-        progress.groups().passed.insert((KEY, 5));
-        assert!(!progress.is_old(KEY, Some(&stored), &removing(5, b())));
-        assert!(progress.is_old(KEY, Some(&stored), &removing(5, b())));
+        let before = group(4, &[us(), a()]);
+        progress.mark_if_someone_left(KEY, Some(&before), &group(5, &[us(), a(), b()]));
+        progress.mark_if_someone_left(KEY, None, &group(5, &[us()]));
+        assert!(!progress.is_ahead(&KEY));
+        progress.mark_if_someone_left(KEY, Some(&before), &group(5, &[us()]));
+        assert!(progress.is_ahead(&KEY));
+    }
+
+    #[tokio::test]
+    async fn what_edits_find_is_yielded_once_and_in_order() {
+        let progress = QueueProgress::default();
+        let found = |timestamp| {
+            let thread = Thread::Group(KEY);
+            dm_content(DataMessage::default(), a().into(), &thread, us(), timestamp)
+        };
+        let time = |content: Content| content.metadata.client_timestamp.timestamp_millis();
+        let waiting = tokio::spawn({
+            let progress = progress.clone();
+            async move { progress.next_found().await }
+        });
+        tokio::task::yield_now().await;
+        progress.found_by_edit(vec![found(1), found(2)]);
+        assert_eq!(time(waiting.await.unwrap()), 1);
+        assert_eq!(time(progress.next_found().await), 2);
+        let none = timeout(Duration::from_millis(10), progress.next_found()).await;
+        assert!(none.is_err());
     }
 
     #[test]

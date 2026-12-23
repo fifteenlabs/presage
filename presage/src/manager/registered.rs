@@ -21,7 +21,7 @@ use libsignal_service::{
     encrypt_device_name,
     groups_v2::{
         decrypt_group, decrypt_group_context_changes, AccessControl, AccessRequired, BannedMember,
-        CredentialsCache, CredentialsCacheError, GroupChange, GroupMemberCandidate,
+        CredentialsCache, CredentialsCacheError, GroupChange, GroupChanges, GroupMemberCandidate,
         GroupOperations, GroupsManager, Role, Timer,
     },
     libsignal_account_keys::AccountEntropyPool,
@@ -74,8 +74,8 @@ use tracing::{debug, error, info, trace, warn, Instrument};
 use url::Url;
 
 use super::group_updates::{
-    ignores_non_member, posted_message, save_after_edit, save_newest, take_signed_change,
-    update_group_of, GroupUpdated, QueueProgress,
+    apply_own_change, catch_up_for_edit, ignores_non_member, posted_message, save_left,
+    save_newest, take_signed_change, update_group_of, GroupUpdated, QueueProgress,
 };
 use crate::backup::{
     convert::BackupEdit,
@@ -732,8 +732,8 @@ impl<S: Store> Manager<S, Registered> {
     /// running and must not wait for this. The change is built against the stored
     /// revision; when another client got there first the server refuses it, and the
     /// group is refetched and the change rebuilt against what it became — a few times,
-    /// after which the conflict is returned. The group is then read back and saved, as
-    /// `create_group` does, so the local copy is canonically the server's.
+    /// after which the conflict is returned. What the others changed is saved and yielded
+    /// by the receive stream. Once the change lands it is applied to the stored group.
     ///
     /// A new photo is uploaded before the change and cached under its path once the
     /// change lands, so `retrieve_group_avatar` serves it without downloading it back.
@@ -751,12 +751,10 @@ impl<S: Store> Manager<S, Registered> {
         if update.is_empty() {
             return Err(Error::EmptyGroupUpdate);
         }
-        self.state.queue_progress.until_read_for_edit().await?;
-        let local = self.stored_group(master_key_bytes).await?;
-        let clearing = update
-            .member_label_access
-            .map(|access| local.members_losing_labels(access))
-            .unwrap_or_default();
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
+        self.stored_group(master_key_bytes).await?;
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
         // Uploaded once, outside the retries: where the photo lives does not
         // depend on the revision the change is rebuilt against.
@@ -769,10 +767,17 @@ impl<S: Store> Manager<S, Registered> {
                     .await?,
             ),
         };
-        let context = self
+        let _moving = progress.moving().await;
+        let local = self.stored_group(master_key_bytes).await?;
+        let clearing = update
+            .member_label_access
+            .map(|access| local.members_losing_labels(access))
+            .unwrap_or_default();
+        let (context, change) = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
+                started,
                 GroupBase::stored(&local),
                 |operations, base, rng| {
                     group_update_actions(
@@ -790,13 +795,8 @@ impl<S: Store> Manager<S, Registered> {
             self.cache_uploaded_group_avatar(master_key_bytes, bytes, path)
                 .await;
         }
-        self.save_group_from_server(
-            &mut groups_manager,
-            master_key_bytes,
-            &local,
-            context.revision,
-        )
-        .await?;
+        self.apply_own_group_change(&mut groups_manager, master_key_bytes, &change)
+            .await;
         Ok(context)
     }
 
@@ -840,7 +840,9 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         mut update: GroupMembersUpdate,
     ) -> Result<GroupContextV2, Error<S::Error>> {
-        self.state.queue_progress.until_read_for_edit().await?;
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         if !local.is_member(self_aci) {
@@ -860,8 +862,8 @@ impl<S: Store> Manager<S, Registered> {
             .zkgroup_server_public_params;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let (candidates, base) = if update.add.is_empty() && update.remove.is_empty() {
-            (Vec::new(), GroupBase::stored(&local))
+        let (candidates, server) = if update.add.is_empty() && update.remove.is_empty() {
+            (Vec::new(), None)
         } else {
             // Only the server's copy says who is banned.
             let mut csprng = StdRng::from_os_rng();
@@ -870,12 +872,27 @@ impl<S: Store> Manager<S, Registered> {
                 fetch_group(&mut groups_manager, &mut csprng, master_key_bytes),
             )
             .await?;
-            (candidates, GroupBase::server(&server))
+            (candidates, Some(server))
+        };
+        let _moving = progress.moving().await;
+        let base = match &server {
+            Some(server) => {
+                self.catch_up_group_for_edit(
+                    &mut groups_manager,
+                    master_key_bytes,
+                    server.version,
+                    started,
+                )
+                .await?;
+                GroupBase::server(server)
+            }
+            None => GroupBase::stored(&self.stored_group(master_key_bytes).await?),
         };
         let applied = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
+                started,
                 base,
                 |operations, base, _| {
                     group_members_actions(
@@ -889,16 +906,14 @@ impl<S: Store> Manager<S, Registered> {
                 },
             )
             .await;
-        let context = match applied {
-            Ok(context) => Some(context),
-            Err(Error::EmptyGroupMembersUpdate) => None,
+        match applied {
+            Ok((context, change)) => {
+                self.apply_own_group_change(&mut groups_manager, master_key_bytes, &change)
+                    .await;
+                return Ok(context);
+            }
+            Err(Error::EmptyGroupMembersUpdate) => {}
             Err(error) => return Err(error),
-        };
-        let own = context.as_ref().and_then(|context| context.revision);
-        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local, own)
-            .await?;
-        if let Some(context) = context {
-            return Ok(context);
         }
         let revision = self.stored_group(master_key_bytes).await?.revision;
         Ok(GroupContextV2 {
@@ -924,7 +939,11 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         promote_to_admin: &[Aci],
     ) -> Result<GroupContextV2, Error<S::Error>> {
-        self.state.queue_progress.until_read_for_edit().await?;
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let _moving = progress.moving().await;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         let pending_self = local.is_pending(ServiceId::from(self_aci));
@@ -935,11 +954,11 @@ impl<S: Store> Manager<S, Registered> {
             return Err(Error::LastAdminMustPromote);
         }
 
-        let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let context = self
+        let (context, _) = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
+                started,
                 GroupBase::stored(&local),
                 |operations, base, _| {
                     leave_actions(
@@ -953,16 +972,10 @@ impl<S: Store> Manager<S, Registered> {
             )
             .await?;
 
-        let mut left = local;
+        // Read again: a conflict brings the copy up.
+        let mut left = self.stored_group(master_key_bytes).await?;
         left.mark_left(self_aci, promote_to_admin, context.revision);
-        save_after_edit(
-            &self.store,
-            &self.state.queue_progress,
-            *master_key_bytes,
-            left,
-            context.revision,
-        )
-        .await?;
+        save_left(&self.store, &progress, *master_key_bytes, left).await?;
         Ok(context)
     }
 
@@ -976,32 +989,69 @@ impl<S: Store> Manager<S, Registered> {
             .ok_or(Error::UnknownGroup)
     }
 
-    /// Read the group back from the server and store it, keeping what only this
-    /// device knows — the canonical state after a change, as `create_group` does. `own`
-    /// is the version our change made, if there was one.
-    async fn save_group_from_server(
-        &mut self,
+    /// Brings the stored group to `revision`, saves what others had changed in it as
+    /// messages from right before `started`, and has the receive loop yield them.
+    async fn catch_up_group_for_edit(
+        &self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
-        local: &Group,
-        own: Option<u32>,
+        revision: u32,
+        started: u64,
     ) -> Result<(), Error<S::Error>> {
-        let mut csprng = StdRng::from_os_rng();
-        let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
-        save_after_edit(
+        let found = catch_up_for_edit(
             &self.store,
+            groups_manager,
             &self.state.queue_progress,
             *master_key_bytes,
-            Group::from_server(server, Some(local)),
-            own,
+            revision,
+            started,
+            self.state.data.service_ids.aci(),
         )
         .await?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        // Our copy has moved, so nothing else will show these: yield them regardless.
+        match self.identified_websocket(false).await {
+            Ok(mut websocket) => {
+                let mut store = self.store.clone();
+                for change in &found {
+                    if let Err(error) =
+                        save_message(&mut store, &mut websocket, change.clone(), None).await
+                    {
+                        error!(%error, "error saving a group change found by an edit");
+                    }
+                }
+            }
+            Err(error) => error!(%error, "could not save the group changes found by an edit"),
+        }
+        self.state.queue_progress.found_by_edit(found);
         Ok(())
+    }
+
+    async fn apply_own_group_change(
+        &self,
+        groups_manager: &mut GroupsManager<GroupCredentials>,
+        master_key_bytes: &GroupMasterKeyBytes,
+        change: &GroupChanges,
+    ) {
+        apply_own_change(
+            &self.store,
+            groups_manager,
+            &self.state.queue_progress,
+            *master_key_bytes,
+            change,
+            self.state.data.service_ids.aci(),
+        )
+        .await
     }
 
     /// Build a change against `base`, PATCH it, and rebuild it against
     /// the server's copy when another client got there first — a few times, then the
-    /// conflict is the caller's. Returns the context carrying the signed change.
+    /// conflict is the caller's. Each time, the stored group first catches up with that
+    /// copy, so the change is always the next one for it. Returns the context carrying
+    /// the signed change, and the change itself, for the caller to apply. The caller
+    /// holds [`QueueProgress::moving`].
     ///
     /// The caller's groups manager is used throughout, so one change and what goes
     /// with it — an upload, the read-back — share one day's group credential.
@@ -1009,13 +1059,14 @@ impl<S: Store> Manager<S, Registered> {
         &self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
+        started: u64,
         mut base: GroupBase,
         mut build: impl FnMut(
             &GroupOperations,
             &GroupBase,
             &mut StdRng,
         ) -> Result<group_change::Actions, Error<S::Error>>,
-    ) -> Result<GroupContextV2, Error<S::Error>> {
+    ) -> Result<(GroupContextV2, GroupChanges), Error<S::Error>> {
         // Seeded from the OS so the future stays `Send` — see `fetch_and_store_group`.
         let mut csprng = StdRng::from_os_rng();
         let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
@@ -1040,17 +1091,39 @@ impl<S: Store> Manager<S, Registered> {
                         to = server.version,
                         "the group moved under the change; rebuilding it"
                     );
+                    self.catch_up_group_for_edit(
+                        groups_manager,
+                        master_key_bytes,
+                        server.version,
+                        started,
+                    )
+                    .await?;
                     base = GroupBase::server(&server);
                 }
                 Err(error) => return Err(error.into()),
             }
         };
 
-        Ok(GroupContextV2 {
+        let context = GroupContextV2 {
             master_key: Some(master_key_bytes.to_vec()),
             revision: Some(applied_revision),
             group_change: Some(signed_change.encode_to_vec()),
-        })
+        };
+        // It has landed: failing now would invite making it again. Without it, our copy
+        // follows the log instead.
+        let change = operations
+            .decrypt_group_change(signed_change)
+            .unwrap_or_else(|error| {
+                warn!(%error, "could not read the group change just made");
+                GroupChanges {
+                    group_id: [0; 32],
+                    editor: self.state.data.service_ids.aci(),
+                    version: applied_revision,
+                    changes: vec![],
+                    change_epoch: u32::MAX,
+                }
+            });
+        Ok((context, change))
     }
 
     /// One member's credential, or `None` with a reason logged. Never fails the caller.
@@ -1443,7 +1516,14 @@ impl<S: Store> Manager<S, Registered> {
                     if let Some(received) = state.pending.pop_front() {
                         return Some((received, state));
                     }
-                    match state.encrypted_messages.next().await {
+                    let incoming = tokio::select! {
+                        found = state.queue_progress.next_found() => {
+                            state.pending.push_back(Received::Content(Box::new(found)));
+                            continue;
+                        }
+                        incoming = state.encrypted_messages.next() => incoming,
+                    };
+                    match incoming {
                         Some(Ok(Incoming::Envelope {
                             envelope,
                             server_delivered_timestamp,
@@ -4040,6 +4120,13 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
 /// handing the conflict to the caller. Signal-Android allows five; a settings edit that
 /// loses three races in a row is contending with something the user should see.
 const GROUP_UPDATE_CONFLICT_RETRIES: u32 = 3;
+
+/// When an edit starts, for dating what it finds others changed before it. The client
+/// dates the edit's own message itself, usually just before calling, so this is a little
+/// earlier to keep them in order.
+fn edit_time() -> u64 {
+    (chrono::Utc::now() - chrono::Duration::seconds(1)).timestamp_millis() as u64
+}
 
 /// The server's current copy of a group, decrypted.
 /// The day's group auth credentials, as libsignal caches them, but ours to keep: a
