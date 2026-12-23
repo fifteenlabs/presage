@@ -762,14 +762,14 @@ impl<S: Store> Manager<S, Registered> {
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
-                local.revision,
-                |operations, version, rng| {
+                GroupBase::stored(&local),
+                |operations, base, rng| {
                     group_update_actions(
                         operations,
                         &clearing,
                         &update,
                         avatar_path.as_deref(),
-                        version,
+                        base.next_version(),
                         rng,
                     )
                 },
@@ -807,7 +807,9 @@ impl<S: Store> Manager<S, Registered> {
     /// Whoever this account holds a profile key credential for joins outright; the
     /// rest are invited, and join when they accept. Ids that are already in the
     /// group, and this account's own, are dropped rather than sent — the server
-    /// refuses a change that re-adds a member. Everything else `update_group` says
+    /// refuses a change that re-adds a member. It also refuses to add anyone still
+    /// banned, so an add lifts their ban in the same change, as Signal-Android and
+    /// Signal-Desktop do. Everything else `update_group` says
     /// about revisions, conflicts and telling the members holds here too; the
     /// returned context must reach the invitees as well, which
     /// `send_message_to_group` now does.
@@ -829,26 +831,37 @@ impl<S: Store> Manager<S, Registered> {
         if update.is_empty() {
             return Err(Error::EmptyGroupMembersUpdate);
         }
-        let candidates = self.group_member_candidates(&update.add).await?;
         let server_public_params = self
             .state
             .service_configuration()
             .zkgroup_server_public_params;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let (candidates, base) = if update.add.is_empty() {
+            (Vec::new(), GroupBase::stored(&local))
+        } else {
+            // Only the server's copy says who is banned.
+            let mut csprng = StdRng::from_os_rng();
+            let (candidates, server) = future::try_join(
+                self.group_member_candidates(&update.add),
+                fetch_group(&mut groups_manager, &mut csprng, master_key_bytes),
+            )
+            .await?;
+            (candidates, GroupBase::server(&server))
+        };
         let context = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
-                local.revision,
-                |operations, version, _| {
+                base,
+                |operations, base, _| {
                     group_members_actions(
                         operations,
                         self_aci,
                         &candidates,
                         &update,
                         &server_public_params,
-                        version,
+                        base,
                     )
                 },
             )
@@ -889,14 +902,14 @@ impl<S: Store> Manager<S, Registered> {
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
-                local.revision,
-                |operations, version, _| {
+                GroupBase::stored(&local),
+                |operations, base, _| {
                     leave_actions(
                         operations,
                         self_aci,
                         pending_self,
                         promote_to_admin,
-                        version,
+                        base.next_version(),
                     )
                 },
             )
@@ -934,7 +947,7 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
-    /// Build a change against the stored revision, PATCH it, and rebuild it against
+    /// Build a change against `base`, PATCH it, and rebuild it against
     /// the server's copy when another client got there first — a few times, then the
     /// conflict is the caller's. Returns the context carrying the signed change.
     ///
@@ -944,10 +957,10 @@ impl<S: Store> Manager<S, Registered> {
         &self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
-        stored_revision: u32,
+        mut base: GroupBase,
         mut build: impl FnMut(
             &GroupOperations,
-            u32,
+            &GroupBase,
             &mut StdRng,
         ) -> Result<group_change::Actions, Error<S::Error>>,
     ) -> Result<GroupContextV2, Error<S::Error>> {
@@ -957,27 +970,25 @@ impl<S: Store> Manager<S, Registered> {
             GroupMasterKey::new(*master_key_bytes),
         ));
 
-        let mut revision = stored_revision;
         let mut conflicts = 0;
         let (signed_change, applied_revision) = loop {
-            let version = revision + 1;
-            let actions = build(&operations, version, &mut csprng)?;
+            let actions = build(&operations, &base, &mut csprng)?;
             match groups_manager
                 .patch_group(&mut csprng, master_key_bytes, actions)
                 .await
             {
-                Ok(change) => break (change, version),
+                Ok(change) => break (change, base.next_version()),
                 Err(ServiceError::GroupChangeConflict)
                     if conflicts < GROUP_UPDATE_CONFLICT_RETRIES =>
                 {
                     conflicts += 1;
                     let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
                     debug!(
-                        from = revision,
+                        from = base.revision,
                         to = server.version,
                         "the group moved under the change; rebuilding it"
                     );
-                    revision = server.version;
+                    base = GroupBase::server(&server);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -3917,6 +3928,33 @@ async fn fetch_group<E: std::error::Error>(
     Ok(decrypt_group(master_key_bytes, encrypted)?)
 }
 
+/// The copy of a group a change is built against.
+struct GroupBase {
+    revision: u32,
+    /// Empty for a stored group, which doesn't keep them.
+    banned: Vec<ServiceId>,
+}
+
+impl GroupBase {
+    fn stored(group: &Group) -> Self {
+        Self {
+            revision: group.revision,
+            banned: Vec::new(),
+        }
+    }
+
+    fn server(group: &libsignal_service::groups_v2::Group) -> Self {
+        Self {
+            revision: group.version,
+            banned: group.members_banned.iter().map(|m| m.user_id).collect(),
+        }
+    }
+
+    fn next_version(&self) -> u32 {
+        self.revision + 1
+    }
+}
+
 /// `avatar_path` stands for `update.avatar`, already uploaded: the CDN path of the
 /// new photo, or empty to remove it.
 fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
@@ -3967,13 +4005,18 @@ fn group_members_actions<E: std::error::Error>(
     candidates: &[GroupMemberCandidate],
     update: &GroupMembersUpdate,
     server_public_params: &ServerPublicParams,
-    version: u32,
+    base: &GroupBase,
 ) -> Result<group_change::Actions, Error<E>> {
     let mut actions = group_change::Actions {
-        version,
+        version: base.next_version(),
         ..Default::default()
     };
     for candidate in candidates {
+        if base.banned.contains(&candidate.service_id) {
+            actions
+                .delete_members_banned
+                .push(operations.build_delete_banned_member_action(candidate.service_id)?);
+        }
         match &candidate.credential {
             Some(credential) => {
                 actions
@@ -5162,18 +5205,59 @@ mod tests {
             &candidates,
             &update,
             &params,
-            5,
+            &GroupBase {
+                revision: 4,
+                banned: vec![],
+            },
         )
         .unwrap();
 
         assert_eq!(actions.version, 5);
         assert!(actions.add_members.is_empty());
         assert_eq!(actions.add_members_pending_profile_key.len(), 1);
+        assert!(actions.delete_members_banned.is_empty());
         assert_eq!(actions.delete_members.len(), 1);
         assert_eq!(actions.modify_member_roles.len(), 1);
         assert_eq!(
             actions.modify_member_roles[0].role,
             i32::from(Role::Administrator)
+        );
+    }
+
+    #[test]
+    fn adding_a_banned_member_lifts_only_their_ban() {
+        let operations = operations();
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = ServiceId::from(Aci::from(Uuid::from_u128(2)));
+        let newcomer = ServiceId::from(Aci::from(Uuid::from_u128(3)));
+        let still_banned = ServiceId::from(Aci::from(Uuid::from_u128(4)));
+        let base = GroupBase {
+            revision: 4,
+            banned: vec![removed, still_banned],
+        };
+        let candidates = [removed, newcomer].map(|service_id| GroupMemberCandidate {
+            service_id,
+            credential: None,
+        });
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+
+        let actions = group_members_actions::<std::io::Error>(
+            &operations,
+            me,
+            &candidates,
+            &GroupMembersUpdate::default(),
+            &params,
+            &base,
+        )
+        .unwrap();
+        assert_eq!(actions.version, 5);
+        assert_eq!(actions.add_members_pending_profile_key.len(), 2);
+        assert_eq!(
+            actions.delete_members_banned,
+            vec![operations
+                .build_delete_banned_member_action(removed)
+                .unwrap()]
         );
     }
 
