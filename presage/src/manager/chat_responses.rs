@@ -4,9 +4,8 @@
 //! marked as owing it a write: it only takes effect sooner, and the next storage
 //! sync corrects it if it was wrong.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
-use chrono::TimeDelta;
 use libsignal_service::{
     content::{Content, ContentBody, Metadata},
     prelude::Uuid,
@@ -38,16 +37,48 @@ pub enum ChatNotice {
     ReportedSpam,
 }
 
+impl ChatNotice {
+    pub fn from_blocked(blocked: bool) -> Self {
+        if blocked {
+            Self::Blocked
+        } else {
+            Self::Unblocked
+        }
+    }
+}
+
 pub type ChatNotices = Vec<(Aci, ChatNotice)>;
 
 /// How long a message may have waited on the server and still change state.
 /// After that the storage service has it, and possibly something newer.
-const MAX_QUEUED: TimeDelta = TimeDelta::minutes(1);
+const MAX_QUEUED: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Standing {
-    blocked: bool,
-    whitelisted: bool,
+pub(super) struct Standing {
+    pub(super) blocked: bool,
+    pub(super) whitelisted: bool,
+}
+
+impl Standing {
+    /// Blocking takes the profile away, and unblocking gives it back.
+    fn from_blocked(blocked: bool) -> Self {
+        Self {
+            blocked,
+            whitelisted: !blocked,
+        }
+    }
+
+    pub(super) fn of(contact: &Contact) -> Self {
+        Self {
+            blocked: contact.blocked,
+            whitelisted: contact.whitelisted,
+        }
+    }
+
+    pub(super) fn apply_to(self, contact: &mut Contact) {
+        contact.blocked = self.blocked;
+        contact.whitelisted = self.whitelisted;
+    }
 }
 
 /// Apply a `MessageRequestResponse` or `Blocked` sync message. `None` when
@@ -85,9 +116,7 @@ pub(super) async fn apply_chat_response<S: Store>(
 }
 
 fn was_queued(metadata: &Metadata) -> bool {
-    metadata
-        .server_delivered_timestamp
-        .is_some_and(|delivered| delivered - metadata.server_timestamp > MAX_QUEUED)
+    metadata.server_delivery_age() > MAX_QUEUED
 }
 
 /// A list unblocks whatever it leaves out, and linked devices have sent
@@ -98,19 +127,17 @@ fn trusts_list(metadata: &Metadata) -> bool {
 
 /// Same outcomes as `applyMessageRequestResponse` in Signal-Desktop, without
 /// deleting the chat.
-fn respond(now: Standing, response: ResponseType, queued: bool) -> (Standing, Vec<ChatNotice>) {
+pub(super) fn respond(
+    now: Standing,
+    response: ResponseType,
+    queued: bool,
+) -> (Standing, Vec<ChatNotice>) {
     let next = match response {
         _ if queued => now,
         ResponseType::Block | ResponseType::BlockAndDelete | ResponseType::BlockAndSpam => {
-            Standing {
-                blocked: true,
-                whitelisted: false,
-            }
+            Standing::from_blocked(true)
         }
-        ResponseType::Accept => Standing {
-            blocked: false,
-            whitelisted: true,
-        },
+        ResponseType::Accept => Standing::from_blocked(false),
         ResponseType::Delete => Standing {
             whitelisted: false,
             ..now
@@ -119,10 +146,8 @@ fn respond(now: Standing, response: ResponseType, queued: bool) -> (Standing, Ve
     };
 
     let mut notices = Vec::new();
-    match (now.blocked, next.blocked) {
-        (false, true) => notices.push(ChatNotice::Blocked),
-        (true, false) => notices.push(ChatNotice::Unblocked),
-        _ => {}
+    if now.blocked != next.blocked {
+        notices.push(ChatNotice::from_blocked(next.blocked));
     }
     if response == ResponseType::Accept && !now.blocked && !now.whitelisted {
         notices.push(ChatNotice::Accepted);
@@ -139,23 +164,18 @@ async fn apply_response<S: Store>(
     own_aci: Aci,
     queued: bool,
 ) -> Result<ChatNotices, S::ContentsStoreError> {
-    if let Some(uuid) = named_aci(response) {
-        if uuid == Uuid::from(own_aci) {
+    if let Some(aci) = response.parse_thread_aci() {
+        if aci == own_aci {
             return Ok(Vec::new());
         }
-        let aci = Aci::from(uuid);
         let mut contact = store
             .contact_by_id(&ServiceId::Aci(aci))
             .await?
-            .unwrap_or_else(|| Contact::minimal(uuid));
-        let now = Standing {
-            blocked: contact.blocked,
-            whitelisted: contact.whitelisted,
-        };
+            .unwrap_or_else(|| Contact::minimal(Uuid::from(aci)));
+        let now = Standing::of(&contact);
         let (next, notices) = respond(now, response.r#type(), queued);
         if next != now {
-            contact.blocked = next.blocked;
-            contact.whitelisted = next.whitelisted;
+            next.apply_to(&mut contact);
             store.save_contact(&contact).await?;
         }
         return Ok(notices.into_iter().map(|notice| (aci, notice)).collect());
@@ -183,12 +203,6 @@ async fn apply_response<S: Store>(
     Ok(Vec::new())
 }
 
-fn named_aci(response: &MessageRequestResponse) -> Option<Uuid> {
-    Uuid::from_slice(response.thread_aci_binary())
-        .ok()
-        .or_else(|| response.thread_aci().parse().ok())
-}
-
 async fn apply_list<S: Store>(
     store: &mut S,
     list: &Blocked,
@@ -204,12 +218,10 @@ async fn apply_list<S: Store>(
     let mut notices = Vec::new();
     for contact in changed_contacts(contacts, acis, &list.numbers, own_aci) {
         store.save_contact(&contact).await?;
-        let notice = if contact.blocked {
-            ChatNotice::Blocked
-        } else {
-            ChatNotice::Unblocked
-        };
-        notices.push((Aci::from(contact.uuid), notice));
+        notices.push((
+            Aci::from(contact.uuid),
+            ChatNotice::from_blocked(contact.blocked),
+        ));
     }
     for (master_key, mut group) in groups {
         let blocked = list.group_ids.contains(&group_id(master_key));
@@ -253,8 +265,7 @@ fn changed_contacts(
                 .as_ref()
                 .is_some_and(|number| numbers.contains(&number.to_string()));
         if contact.blocked != blocked {
-            contact.blocked = blocked;
-            contact.whitelisted = !blocked;
+            Standing::from_blocked(blocked).apply_to(&mut contact);
             changed.push(contact);
         }
     }
@@ -273,6 +284,8 @@ pub(super) fn group_id(master_key: GroupMasterKeyBytes) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
+
     use super::*;
 
     const STRANGER: Standing = Standing {
@@ -432,18 +445,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(listed_acis(&malformed), None);
-
-        for response in [
-            MessageRequestResponse {
-                thread_aci: Some(uuid.to_string()),
-                ..Default::default()
-            },
-            MessageRequestResponse {
-                thread_aci_binary: Some(uuid.as_bytes().to_vec()),
-                ..Default::default()
-            },
-        ] {
-            assert_eq!(named_aci(&response), Some(uuid));
-        }
     }
 }
