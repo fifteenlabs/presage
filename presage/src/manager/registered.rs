@@ -74,8 +74,8 @@ use tracing::{debug, error, info, trace, warn, Instrument};
 use url::Url;
 
 use super::group_updates::{
-    ignores_non_member, posted_message, take_signed_change, update_group_of, GroupUpdated,
-    QueueProgress,
+    ignores_non_member, posted_message, save_newest, take_signed_change, update_group_of,
+    GroupUpdated, QueueProgress,
 };
 use crate::backup::{
     convert::BackupEdit,
@@ -550,7 +550,7 @@ impl<S: Store> Manager<S, Registered> {
             .service_configuration()
             .zkgroup_server_public_params;
 
-        // See the note in `upsert_group`: a `ThreadRng` temporary living across the
+        // See the note in `fetch_and_store_group`: a `ThreadRng` temporary living across the
         // await below would make this future `!Send` for no reason.
         let mut csprng = StdRng::from_os_rng();
         let request =
@@ -614,7 +614,7 @@ impl<S: Store> Manager<S, Registered> {
         avatar: Option<&AvatarBytes>,
         members: &[ServiceId],
     ) -> Result<GroupMasterKeyBytes, Error<S::Error>> {
-        // See `upsert_group`: a `ThreadRng` temporary across the awaits below would make
+        // See `fetch_and_store_group`: a `ThreadRng` temporary across the awaits below would make
         // this future `!Send` for no reason.
         let mut csprng = StdRng::from_os_rng();
         let mut master_key_bytes: GroupMasterKeyBytes = [0u8; 32];
@@ -751,7 +751,7 @@ impl<S: Store> Manager<S, Registered> {
         if update.is_empty() {
             return Err(Error::EmptyGroupUpdate);
         }
-        self.state.queue_progress.until_read().await?;
+        self.state.queue_progress.until_read_for_edit().await?;
         let local = self.stored_group(master_key_bytes).await?;
         let clearing = update
             .member_label_access
@@ -835,7 +835,7 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         mut update: GroupMembersUpdate,
     ) -> Result<GroupContextV2, Error<S::Error>> {
-        self.state.queue_progress.until_read().await?;
+        self.state.queue_progress.until_read_for_edit().await?;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         if !local.is_member(self_aci) {
@@ -918,7 +918,7 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         promote_to_admin: &[Aci],
     ) -> Result<GroupContextV2, Error<S::Error>> {
-        self.state.queue_progress.until_read().await?;
+        self.state.queue_progress.until_read_for_edit().await?;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         let pending_self = local.is_pending(ServiceId::from(self_aci));
@@ -949,8 +949,13 @@ impl<S: Store> Manager<S, Registered> {
 
         let mut left = local;
         left.mark_left(self_aci, promote_to_admin, context.revision);
-        self.state.queue_progress.mark_ahead(*master_key_bytes);
-        self.store.save_group(*master_key_bytes, left).await?;
+        save_newest(
+            &self.store,
+            &self.state.queue_progress,
+            *master_key_bytes,
+            left,
+        )
+        .await?;
         Ok(context)
     }
 
@@ -974,10 +979,13 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<(), Error<S::Error>> {
         let mut csprng = StdRng::from_os_rng();
         let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
-        self.state.queue_progress.mark_ahead(*master_key_bytes);
-        self.store
-            .save_group(*master_key_bytes, Group::from_server(server, Some(local)))
-            .await?;
+        save_newest(
+            &self.store,
+            &self.state.queue_progress,
+            *master_key_bytes,
+            Group::from_server(server, Some(local)),
+        )
+        .await?;
         Ok(())
     }
 
@@ -998,7 +1006,7 @@ impl<S: Store> Manager<S, Registered> {
             &mut StdRng,
         ) -> Result<group_change::Actions, Error<S::Error>>,
     ) -> Result<GroupContextV2, Error<S::Error>> {
-        // Seeded from the OS so the future stays `Send` — see `upsert_group`.
+        // Seeded from the OS so the future stays `Send` — see `fetch_and_store_group`.
         let mut csprng = StdRng::from_os_rng();
         let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
             GroupMasterKey::new(*master_key_bytes),
@@ -2454,17 +2462,18 @@ impl<S: Store> Manager<S, Registered> {
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
         let self_aci = self.state.data.service_ids.aci();
-        let Some(group) = upsert_group(
-            &self.store,
-            &mut groups_manager,
-            &self.state.queue_progress,
-            &master_key_bytes,
-            &0,
-            self_aci,
-        )
-        .await?
-        else {
-            return Err(Error::UnknownGroup);
+        let group = match load_group(&self.store, master_key_bytes).await {
+            Some(group) if !group.needs_hydration => group,
+            local => refresh_group(
+                &self.store,
+                &mut groups_manager,
+                &self.state.queue_progress,
+                master_key_bytes,
+                local,
+                self_aci,
+            )
+            .await?
+            .ok_or(Error::UnknownGroup)?,
         };
 
         stamp_group_context(&mut content_body, &master_key_bytes, group.revision);
@@ -3227,20 +3236,6 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
-    async fn groups_to_hydrate(&self) -> Result<Vec<GroupMasterKeyBytes>, Error<S::Error>> {
-        Ok(self
-            .store
-            .groups()
-            .await?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(%e, "failed to load group, skipping"))
-                    .ok()
-            })
-            .filter(|(_, g)| g.needs_hydration)
-            .map(|(mk, _)| mk)
-            .collect())
-    }
-
     /// Fetches the groups known only by their key, or restored from a backup.
     ///
     /// Waits, like [`Self::update_group`], for the messages that arrived offline to be
@@ -3250,12 +3245,32 @@ impl<S: Store> Manager<S, Registered> {
         // bounds both — not the number of groups.
         const HYDRATION_WORKERS: usize = 5;
 
-        if self.groups_to_hydrate().await?.is_empty() {
+        let waiting: Vec<GroupMasterKeyBytes> = self
+            .store
+            .groups()
+            .await?
+            .filter_map(|r| {
+                r.map_err(|e| warn!(%e, "failed to load group, skipping"))
+                    .ok()
+            })
+            .filter(|(_, g)| g.needs_hydration)
+            .map(|(mk, _)| mk)
+            .collect();
+        if waiting.is_empty() {
             return Ok(());
         }
         self.state.queue_progress.until_read().await?;
-        // Read again: messages have brought some of them along meanwhile.
-        let stubs = self.groups_to_hydrate().await?;
+
+        // Messages may have brought some of them along meanwhile.
+        let mut stubs = Vec::with_capacity(waiting.len());
+        for master_key in waiting {
+            if load_group(&self.store, master_key)
+                .await
+                .is_some_and(|group| group.needs_hydration)
+            {
+                stubs.push(master_key);
+            }
+        }
 
         info!(count = stubs.len(), "hydrating groups");
         let Some(&first) = stubs.first() else {
@@ -3965,7 +3980,7 @@ const MAX_INLINE_BODY_SIZE_BYTES: usize = 2048;
 
 pub const LONG_TEXT_CONTENT_TYPE: &str = "text/x-signal-plain";
 
-fn data_message_mut(body: &mut ContentBody) -> Option<&mut DataMessage> {
+pub(super) fn data_message_mut(body: &mut ContentBody) -> Option<&mut DataMessage> {
     match body {
         ContentBody::DataMessage(m) => Some(m),
         ContentBody::EditMessage(EditMessage { data_message, .. }) => data_message.as_mut(),
@@ -4270,25 +4285,6 @@ fn leave_orphans_the_group(group: &Group, self_aci: Aci, promote_to_admin: &[Aci
         && !others.any(|m| m.role == Role::Administrator || promote_to_admin.contains(&m.aci))
 }
 
-async fn upsert_group<S: Store>(
-    store: &S,
-    groups_manager: &mut GroupsManager<GroupCredentials>,
-    progress: &QueueProgress,
-    master_key_bytes: &[u8],
-    revision: &u32,
-    self_aci: Aci,
-) -> Result<Option<Group>, Error<S::Error>> {
-    let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
-    let local = load_group(store, master_key).await;
-    if local
-        .as_ref()
-        .is_some_and(|group| group.is_current_at(*revision))
-    {
-        return Ok(local);
-    }
-    refresh_group(store, groups_manager, progress, master_key, local, self_aci).await
-}
-
 pub(super) async fn load_group<S: Store>(
     store: &S,
     master_key: GroupMasterKeyBytes,
@@ -4367,9 +4363,9 @@ pub(super) async fn fetch_and_store_group<S: Store>(
             }
             Err(e) => return Err(e),
         };
-    progress.mark_ahead(master_key);
-    store.save_group(master_key, group).await?;
-    Ok(store.group(master_key).await?)
+    save_newest(store, progress, master_key, group)
+        .await
+        .map(Some)
 }
 
 /// The sync message body that tells the other devices about an install or a
@@ -4550,7 +4546,7 @@ fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes,
 
 /// The context of a group message that carries a signed group change, the only
 /// group message that goes to people who aren't members.
-fn signed_group_change(body: &ContentBody) -> Option<&GroupContextV2> {
+pub(super) fn signed_group_change(body: &ContentBody) -> Option<&GroupContextV2> {
     match body {
         ContentBody::DataMessage(message) => message
             .group_v2
@@ -4718,7 +4714,7 @@ async fn is_blocked_sender<S: Store>(
         .is_some_and(|contact| contact.blocked))
 }
 
-pub(super) async fn group_by_master_key<S: Store>(
+async fn group_by_master_key<S: Store>(
     store: &S,
     master_key: Option<&[u8]>,
 ) -> Result<Option<Group>, S::ContentsStoreError> {

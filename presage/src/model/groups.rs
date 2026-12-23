@@ -207,6 +207,10 @@ impl Group {
             .any(|p| p.service_id() == service_id)
     }
 
+    pub(crate) fn is_requesting(&self, aci: Aci) -> bool {
+        self.requesting_members.iter().any(|r| r.aci == aci)
+    }
+
     /// Whether this account is still in the group, as a member or an invitee.
     /// Leaving, or being removed, is what makes this false — there is no flag.
     pub fn is_active(&self, self_aci: Aci) -> bool {
@@ -360,10 +364,7 @@ impl Group {
             GroupChange::NewRequestingMember(requesting) => {
                 let known = self.is_member(requesting.aci)
                     || self.is_pending(requesting.aci.into())
-                    || self
-                        .requesting_members
-                        .iter()
-                        .any(|r| r.aci == requesting.aci);
+                    || self.is_requesting(requesting.aci);
                 if !known {
                     self.requesting_members.push(requesting.clone().into());
                 }
@@ -548,10 +549,10 @@ impl From<libsignal_service::groups_v2::AccessControl> for AccessControl {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn server_group(version: u32) -> libsignal_service::groups_v2::Group {
+    pub(crate) fn server_group(version: u32) -> libsignal_service::groups_v2::Group {
         libsignal_service::groups_v2::Group {
             title: "Renamed".into(),
             avatar: String::new(),
