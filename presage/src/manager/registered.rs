@@ -20,8 +20,9 @@ use libsignal_service::{
     content::{CallMessage, Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{
-        decrypt_group, AccessControl, AccessRequired, BannedMember, CredentialsCache,
-        CredentialsCacheError, GroupMemberCandidate, GroupOperations, GroupsManager, Role, Timer,
+        decrypt_group, decrypt_group_context_changes, AccessControl, AccessRequired, BannedMember,
+        CredentialsCache, CredentialsCacheError, GroupChange, GroupMemberCandidate,
+        GroupOperations, GroupsManager, Role, Timer,
     },
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
@@ -2394,7 +2395,7 @@ impl<S: Store> Manager<S, Registered> {
         let self_id = ServiceId::from(self_aci);
         // Invitees rarely have a profile key on file, so they get an identified send.
         let mut recipients = Vec::new();
-        for service_id in group_recipients(&group, self_id, carries_group_change(&content_body)) {
+        for service_id in group_recipients(&group, self_id, signed_group_change(&content_body)) {
             let unidentified_access =
                 self.store
                     .profile_key(&service_id)
@@ -2430,10 +2431,11 @@ impl<S: Store> Manager<S, Registered> {
                     debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
                     None
                 }
-                // An invitee we could not reach still has the invitation on the
-                // group server; the members' delivery is what the caller is owed.
-                Err(error) if group.is_pending(service_id) => {
-                    debug!(%error, service_id = %service_id.service_id_string(), "could not deliver to an invitee");
+                // The group server still has the change for an invitee or a removed
+                // member we could not reach; the members' delivery is what the caller
+                // is owed.
+                Err(error) if !service_id.aci().is_some_and(|aci| group.is_member(aci)) => {
+                    debug!(%error, service_id = %service_id.service_id_string(), "could not deliver to someone who isn't a member");
                     None
                 }
                 Err(error) => Some(error),
@@ -4505,38 +4507,63 @@ fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes,
     }
 }
 
-/// Whether a group message carries a signed group change, the only group
-/// message pending invitees receive.
-fn carries_group_change(body: &ContentBody) -> bool {
-    matches!(
-        body,
-        ContentBody::DataMessage(DataMessage {
-            group_v2: Some(GroupContextV2 {
-                group_change: Some(_),
-                ..
-            }),
-            ..
-        })
-    )
+/// The context of a group message that carries a signed group change, the only
+/// group message that goes to people who aren't members.
+fn signed_group_change(body: &ContentBody) -> Option<&GroupContextV2> {
+    match body {
+        ContentBody::DataMessage(message) => message
+            .group_v2
+            .as_ref()
+            .filter(|context| context.group_change.is_some()),
+        _ => None,
+    }
 }
 
-/// Who a group message goes to: every member but us, and the pending
-/// invitees too when the message is a group change, since the change that
-/// invited them is how they learn of the invitation and read the master key.
-/// Signal-Android and Desktop send ordinary group messages to full members
-/// only.
-fn group_recipients(group: &Group, self_id: ServiceId, invitees: bool) -> Vec<ServiceId> {
-    let invitees = invitees
-        .then_some(&group.pending_members)
-        .into_iter()
-        .flatten()
-        .map(|pending| pending.service_id());
-    group
+/// Who a group message goes to: every member but us. A group change also goes to
+/// the pending invitees, who learn of the invitation and read the master key from
+/// it, and to everyone it removes, who would otherwise still think they are in the
+/// group. Signal-Android and Signal-Desktop do the same.
+fn group_recipients(
+    group: &Group,
+    self_id: ServiceId,
+    change: Option<&GroupContextV2>,
+) -> Vec<ServiceId> {
+    let mut recipients: Vec<_> = group
         .members
         .iter()
         .map(|member| ServiceId::from(member.aci))
-        .chain(invitees)
-        .filter(|id| *id != self_id)
+        .collect();
+    if let Some(change) = change {
+        recipients.extend(group.pending_members.iter().map(|p| p.service_id()));
+        for removed in removed_by(change) {
+            if !recipients.contains(&removed) {
+                recipients.push(removed);
+            }
+        }
+    }
+    recipients.retain(|id| *id != self_id);
+    recipients
+}
+
+/// The members, invitees and people asking to join that a group change removes.
+fn removed_by(change: &GroupContextV2) -> Vec<ServiceId> {
+    let changes = match decrypt_group_context_changes(change) {
+        Ok(changes) => changes,
+        Err(error) => {
+            warn!(%error, "can't read who a group change removes, so they won't be told");
+            None
+        }
+    };
+    changes
+        .into_iter()
+        .flat_map(|changes| changes.changes)
+        .filter_map(|change| match change {
+            GroupChange::DeleteMember(aci) | GroupChange::DeleteRequestingMember(aci) => {
+                Some(aci.into())
+            }
+            GroupChange::DeletePendingMember(id) => Some(id),
+            _ => None,
+        })
         .collect()
 }
 
@@ -5892,31 +5919,73 @@ mod tests {
                 timestamp: 0,
             }];
             let own = ServiceId::from(own);
+            let change = ContentBody::DataMessage(DataMessage {
+                group_v2: Some(GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(6),
+                    group_change: Some(vec![]),
+                }),
+                ..Default::default()
+            });
 
             assert_eq!(
-                group_recipients(&group, own, false),
+                group_recipients(&group, own, None),
                 vec![ServiceId::from(member_aci)]
             );
             assert_eq!(
-                group_recipients(&group, own, true),
+                group_recipients(&group, own, signed_group_change(&change)),
                 vec![
                     ServiceId::from(member_aci),
                     ServiceId::from(Aci::from(invitee))
                 ]
             );
+            assert!(
+                signed_group_change(&ContentBody::DataMessage(DataMessage::default())).is_none()
+            );
+        }
 
-            let change = ContentBody::DataMessage(DataMessage {
-                group_v2: Some(GroupContextV2 {
-                    master_key: Some(GROUP.to_vec()),
-                    revision: Some(6),
-                    group_change: Some(vec![1]),
-                }),
+        #[test]
+        fn a_group_change_reaches_everyone_it_removes_once() {
+            let [me, member_aci, removed, asked, readded] =
+                [1, 2, 3, 4, 5].map(|id| Aci::from(Uuid::from_u128(id)));
+            let invitee = ServiceId::from(Aci::from(Uuid::from_u128(6)));
+            let group = group_with(
+                [me, member_aci, readded]
+                    .map(|aci| member(aci, Role::Default))
+                    .to_vec(),
+            );
+            let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
+                GroupMasterKey::new(GROUP),
+            ));
+            let actions = group_change::Actions {
+                delete_members: [me, removed, readded]
+                    .map(|aci| operations.build_remove_member_action(aci).unwrap())
+                    .to_vec(),
+                delete_members_pending_profile_key: vec![operations
+                    .build_remove_pending_member_action(invitee)
+                    .unwrap()],
+                delete_members_pending_admin_approval: vec![operations
+                    .build_remove_requesting_member_action(asked)
+                    .unwrap()],
                 ..Default::default()
-            });
-            assert!(carries_group_change(&change));
-            assert!(!carries_group_change(&ContentBody::DataMessage(
-                DataMessage::default()
-            )));
+            };
+            let change = GroupContextV2 {
+                master_key: Some(GROUP.to_vec()),
+                revision: Some(6),
+                group_change: Some(
+                    operations
+                        .encrypt_group_change(me, actions)
+                        .unwrap()
+                        .encode_to_vec(),
+                ),
+            };
+
+            let recipients = group_recipients(&group, me.into(), Some(&change));
+            assert_eq!(recipients.len(), 5);
+            for id in [member_aci, readded, removed, asked].map(ServiceId::from) {
+                assert!(recipients.contains(&id));
+            }
+            assert!(recipients.contains(&invitee));
         }
 
         #[test]
