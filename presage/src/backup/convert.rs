@@ -114,10 +114,10 @@ fn file_pointer_to_attachment_pointer(
         blur_hash: fp.blur_hash.clone(),
         ..Default::default()
     };
-    let Some((locator, cdn_key)) = fp.locator_info.as_ref().and_then(|locator| {
-        let cdn_key = locator.transit_cdn_key.clone().filter(|k| !k.is_empty())?;
-        Some((locator, cdn_key))
-    }) else {
+    let Some(locator) = &fp.locator_info else {
+        return metadata;
+    };
+    let Some(cdn_key) = locator.transit_cdn_key.as_deref().and_then(non_empty) else {
         return metadata;
     };
 
