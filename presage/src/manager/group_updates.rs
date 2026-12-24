@@ -28,6 +28,7 @@ use libsignal_service::{
         GroupContextV2, SyncMessage,
     },
     protocol::{Aci, ServiceId},
+    websocket::{Identified, SignalWebSocket},
     zkgroup::{GroupMasterKeyBytes, ServerPublicParams},
     ServiceIdExt,
 };
@@ -36,12 +37,12 @@ use tokio::{
     sync::{watch, Notify, OwnedMutexGuard},
     time::{error::Elapsed, timeout},
 };
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 use super::group_comparison::actions_between;
 use super::registered::{
-    data_message_mut, fetch_and_store_group, group_by_id, load_group, signed_group_change,
-    GroupCredentials,
+    data_message_mut, fetch_newest_group, group_by_id, load_group, save_message,
+    signed_group_change, GroupCredentials, Newest,
 };
 use crate::{
     backup::{
@@ -101,8 +102,9 @@ struct Groups {
     /// too: a connection can be long dead before we notice, and what was sent
     /// meanwhile then comes after a state that is ahead of it.
     ahead: HashSet<GroupMasterKeyBytes>,
-    /// The versions whose change a message or an edit of ours showed by itself, while the
-    /// server couldn't be asked and our copy stayed behind. The log will list them again.
+    /// The versions whose change is shown while our copy is still behind it, because the
+    /// server couldn't be asked or an edit is about to store it. The log will list them
+    /// again.
     told: HashSet<(GroupMasterKeyBytes, u32)>,
 }
 
@@ -302,15 +304,68 @@ struct Brought {
     missed: Vec<MissedChange>,
     /// `missed` covers the change the message carries too.
     covers_message: bool,
+    to_store: ToStore,
+}
+
+/// What storing a [`Brought`] group takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToStore {
+    /// It is stored already, or there is nothing to store.
+    Nothing,
+    /// It is at the version the message names.
+    Version,
+    /// It is the newest state, which may be ahead of the messages still to be read.
+    Newest,
+    /// It is the newest state, and the message names a later version without proving that
+    /// it exists. No honest client does, so the message is judged by this state. Our copy
+    /// stays where it is: putting it ahead of the queue would let anyone who still has
+    /// the group's key turn off judging for everyone.
+    FalseClaim,
+}
+
+impl ToStore {
+    /// For the state the server gave when asked for `revision`.
+    fn asked_for(revision: u32, group: &Group, change: Option<&GroupChanges>) -> Self {
+        if group.revision >= revision {
+            Self::Version
+        } else if change.is_none() {
+            Self::FalseClaim
+        } else {
+            Self::Newest
+        }
+    }
 }
 
 impl Brought {
-    fn with(group: Group, missed: Vec<MissedChange>) -> Self {
+    fn with(group: Group, missed: Vec<MissedChange>, to_store: ToStore) -> Self {
         Self {
             group,
             missed,
             covers_message: false,
+            to_store,
         }
+    }
+
+    /// Stores the group, and has it be the one that is stored. The caller holds
+    /// [`QueueProgress::moving`].
+    async fn store<S: Store>(
+        &mut self,
+        store: &S,
+        progress: &QueueProgress,
+        master_key: GroupMasterKeyBytes,
+    ) -> Result<(), Error<S::Error>> {
+        self.group = match self.to_store {
+            ToStore::Nothing | ToStore::FalseClaim => return Ok(()),
+            ToStore::Version => save_newer(store, master_key, self.group.clone()).await?,
+            ToStore::Newest => save_newest(store, progress, master_key, self.group.clone()).await?,
+        };
+        Ok(())
+    }
+
+    /// Whether the group says what the message that led here was allowed to do.
+    fn judges(&self, progress: &QueueProgress, master_key: &GroupMasterKeyBytes) -> bool {
+        !self.group.needs_hydration
+            && (self.to_store == ToStore::FalseClaim || !progress.is_ahead(master_key))
     }
 }
 
@@ -344,46 +399,59 @@ pub(super) async fn update_group_of<S: Store>(
     }) else {
         return GroupUpdated::default();
     };
-    // A signed change says for sure that its version exists; the rest is the sender's word.
-    let revision = context.revision.max(change.map(|change| change.version));
+    // A signed change proves that its version exists; the rest is the sender's word.
+    let revision = change.map(|change| change.version).or(context.revision);
     let (stored, _moving) = progress
         .stored_for_message(&master_key, revision, || load_group(store, master_key))
         .await;
-    let is_old = change.is_some_and(|change| is_old(stored.as_ref(), change));
+    let is_old = change.is_some_and(|change| {
+        is_old(stored.as_ref(), change)
+            || progress
+                .groups()
+                .told
+                .contains(&(master_key, change.version))
+    });
+    let brought = match (revision, stored) {
+        (Some(revision), stored) => {
+            let updated = async {
+                let mut brought = update_group_to::<S::Error>(
+                    groups_manager,
+                    progress,
+                    master_key,
+                    stored,
+                    revision,
+                    change,
+                    self_aci,
+                )
+                .await?;
+                brought.store(store, progress, master_key).await?;
+                Ok::<_, Error<S::Error>>(brought)
+            };
+            match updated.await {
+                Ok(brought) => brought,
+                Err(error) => {
+                    warn!(%error, "could not update the group of a message");
+                    if let Some(change) = change.filter(|_| !is_old) {
+                        progress.groups().told.insert((master_key, change.version));
+                    }
+                    return GroupUpdated {
+                        nothing_new: is_old && brings_only_a_change(&content.body),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        (None, Some(stored)) => Brought::with(stored, vec![], ToStore::Nothing),
+        (None, None) => return GroupUpdated::default(),
+    };
+    let judged = brought.judges(progress, &master_key);
     let Brought {
         group,
         missed,
         covers_message,
-    } = match (revision, stored) {
-        (Some(revision), stored) => match update_group_to(
-            store,
-            groups_manager,
-            progress,
-            master_key,
-            stored,
-            revision,
-            change,
-            self_aci,
-        )
-        .await
-        {
-            Ok(brought) => brought,
-            Err(error) => {
-                warn!(%error, "could not update the group of a message");
-                if let Some(change) = change.filter(|_| !is_old) {
-                    progress.groups().told.insert((master_key, change.version));
-                }
-                return GroupUpdated {
-                    nothing_new: is_old && brings_only_a_change(&content.body),
-                    ..Default::default()
-                };
-            }
-        },
-        (None, Some(stored)) => Brought::with(stored, vec![]),
-        (None, None) => return GroupUpdated::default(),
-    };
+        ..
+    } = brought;
     trace!(?group, "updated group");
-    let judged = !group.needs_hydration && !progress.is_ahead(&master_key);
     let before = content.metadata.client_timestamp.timestamp_millis() as u64;
     GroupUpdated {
         group: judged.then_some(group),
@@ -449,12 +517,10 @@ async fn missed_as_messages<S: Store>(
     messages
 }
 
-/// Brings the stored group to `revision`, or to its newest version when that is older,
-/// and says what was missed on the way. An error means that the server couldn't be
-/// asked.
-#[allow(clippy::too_many_arguments)]
-async fn update_group_to<S: Store>(
-    store: &S,
+/// Brings a copy of the stored group to `revision`, or to its newest version when that is
+/// older, and says what was missed on the way. Storing it is up to the caller. An error
+/// means that the server couldn't be asked.
+async fn update_group_to<E: std::error::Error>(
     groups_manager: &mut GroupsManager<GroupCredentials>,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
@@ -462,9 +528,11 @@ async fn update_group_to<S: Store>(
     revision: u32,
     change: Option<&GroupChanges>,
     self_aci: Aci,
-) -> Result<Brought, Error<S::Error>> {
+) -> Result<Brought, Error<E>> {
     let local = match local {
-        Some(local) if has_reached(&local, revision) => return Ok(Brought::with(local, vec![])),
+        Some(local) if has_reached(&local, revision) => {
+            return Ok(Brought::with(local, vec![], ToStore::Nothing))
+        }
         local => local,
     };
 
@@ -474,8 +542,7 @@ async fn update_group_to<S: Store>(
         .and_then(|(local, change)| group_after_change(local, change, revision, self_aci))
     {
         debug!(revision, "applied the group change of a message");
-        let group = save_newer(store, master_key, changed).await?;
-        return Ok(Brought::with(group, vec![]));
+        return Ok(Brought::with(changed, vec![], ToStore::Version));
     }
 
     // From our version, so each change is applied in turn. The log starts where this
@@ -501,16 +568,20 @@ async fn update_group_to<S: Store>(
             continue;
         };
         debug!(from, to = group.revision, "followed the group log");
-        if group.revision < revision {
-            // The message names a version that doesn't exist: this is the newest.
-            progress.mark_ahead(master_key);
+        let to_store = ToStore::asked_for(revision, &group, change);
+        if to_store == ToStore::FalseClaim {
+            debug!(
+                revision,
+                "a message names a group version that doesn't exist"
+            );
+            return Ok(Brought::with(group, vec![], to_store));
         }
-        let group = save_newer(store, master_key, group).await?;
         if start.is_none() {
             return Ok(compared(
                 master_key,
                 local.as_ref(),
                 group,
+                to_store,
                 change,
                 self_aci,
             ));
@@ -522,29 +593,35 @@ async fn update_group_to<S: Store>(
                 && !progress.groups().told.remove(&(master_key, version))
         });
         let missed = missed.into_iter().map(MissedChange::from).collect();
-        return Ok(Brought::with(group, missed));
+        return Ok(Brought::with(group, missed, to_store));
     }
 
     debug!(revision, "no usable group log; fetching the newest state");
-    let group = fetch_and_store_group(
-        store,
-        groups_manager,
-        progress,
-        master_key,
-        local.clone(),
-        self_aci,
-    )
-    .await?;
-    // The server refused a group we never stored: we aren't in it, nor is anyone we know.
-    // While the queue is being read, we may have been in it when the message was sent.
-    let group = group.unwrap_or_else(|| {
-        progress.mark_ahead(master_key);
-        Group::default()
-    });
+    let (group, to_store) =
+        match fetch_newest_group(groups_manager, master_key, local.clone(), self_aci).await? {
+            Newest::State(group) => {
+                if ToStore::asked_for(revision, &group, change) == ToStore::FalseClaim {
+                    debug!(
+                        revision,
+                        "a message names a group version that doesn't exist"
+                    );
+                    return Ok(Brought::with(group, vec![], ToStore::FalseClaim));
+                }
+                (group, ToStore::Newest)
+            }
+            Newest::Refused(Some(left)) => (left, ToStore::Newest),
+            // We never stored it: we aren't in it, nor is anyone we know. While the queue
+            // is being read, we may have been in it when the message was sent.
+            Newest::Refused(None) => {
+                progress.mark_ahead(master_key);
+                (Group::default(), ToStore::Nothing)
+            }
+        };
     Ok(compared(
         master_key,
         local.as_ref(),
         group,
+        to_store,
         change,
         self_aci,
     ))
@@ -557,13 +634,14 @@ fn compared(
     master_key: GroupMasterKeyBytes,
     before: Option<&Group>,
     after: Group,
+    to_store: ToStore,
     change: Option<&GroupChanges>,
     self_aci: Aci,
 ) -> Brought {
     let Some(before) = before.filter(|before| {
         !before.needs_hydration && (after.revision > before.revision || !after.is_member(self_aci))
     }) else {
-        return Brought::with(after, vec![]);
+        return Brought::with(after, vec![], to_store);
     };
     let operations = group_operations(master_key);
     let actions = if before.is_member(self_aci) {
@@ -592,6 +670,7 @@ fn compared(
         group: after,
         covers_message: !missed.is_empty(),
         missed,
+        to_store,
     }
 }
 
@@ -680,7 +759,8 @@ fn follow_log(
 }
 
 /// Stores the newest state of a group, which may be ahead of the messages still being
-/// read. Everything that doesn't follow the queue stores groups through here.
+/// read. Everything that doesn't follow the queue stores groups through here. The caller
+/// holds [`QueueProgress::moving`].
 pub(super) async fn save_newest<S: Store>(
     store: &S,
     progress: &QueueProgress,
@@ -692,22 +772,26 @@ pub(super) async fn save_newest<S: Store>(
     save_newer(store, master_key, group).await
 }
 
-/// Brings our copy to `revision` for an edit, before the edit is built on that version,
-/// and returns what others had changed until then, as messages from right before `before`.
-/// As in Signal-Desktop, our own change is then always the next one. The caller holds
-/// [`QueueProgress::moving`].
+/// Brings our copy to `revision` for an edit, before the edit is built on that version.
+/// What others had changed until then is saved as messages from right before `before`, and
+/// yielded by the receive loop. As in Signal-Desktop, our own change is then always the
+/// next one. The caller holds [`QueueProgress::moving`].
+///
+/// A client may give up on an edit at any await. Nothing shows these changes once our
+/// copy has moved, so they are saved first.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn catch_up_for_edit<S: Store>(
-    store: &S,
+    store: &mut S,
+    websocket: &mut SignalWebSocket<Identified>,
     groups_manager: &mut GroupsManager<GroupCredentials>,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     revision: u32,
     before: u64,
     self_aci: Aci,
-) -> Result<Vec<Content>, Error<S::Error>> {
+) -> Result<(), Error<S::Error>> {
     let local = load_group(store, master_key).await;
-    let brought = update_group_to(
-        store,
+    let mut brought = update_group_to::<S::Error>(
         groups_manager,
         progress,
         master_key,
@@ -717,8 +801,28 @@ pub(super) async fn catch_up_for_edit<S: Store>(
         self_aci,
     )
     .await?;
+    let missed = std::mem::take(&mut brought.missed);
+    let versions: Vec<_> = missed
+        .iter()
+        .filter_map(|missed| Some((master_key, missed.revision?)))
+        .collect();
+    let found = missed_as_messages(store, master_key, missed, before, self_aci).await;
+    progress.groups().told.extend(&versions);
+    for change in &found {
+        if let Err(error) = save_message(store, websocket, change.clone(), None).await {
+            error!(%error, "error saving a group change found by an edit");
+        }
+    }
     progress.mark_if_someone_left(master_key, local.as_ref(), &brought.group);
-    Ok(missed_as_messages(store, master_key, brought.missed, before, self_aci).await)
+    let stored = brought.store(store, progress, master_key).await;
+    // After the group, which clients read when they get these.
+    progress.found_by_edit(found);
+    stored?;
+    let mut groups = progress.groups();
+    for version in &versions {
+        groups.told.remove(version);
+    }
+    Ok(())
 }
 
 /// Brings our copy past the change this device just made. The change has landed, so a
@@ -733,26 +837,24 @@ pub(super) async fn apply_own_change<S: Store>(
     self_aci: Aci,
 ) {
     let local = load_group(store, master_key).await;
-    let applied = update_group_to(
-        store,
-        groups_manager,
-        progress,
-        master_key,
-        local.clone(),
-        change.version,
-        Some(change),
-        self_aci,
-    )
-    .await;
-    match applied {
+    let applied = async {
         // Nothing can be missed: the change was built on our copy.
-        Ok(Brought { group, .. }) => {
-            progress.mark_if_someone_left(master_key, local.as_ref(), &group)
-        }
-        Err(error) => {
-            warn!(%error, "changed the group but could not update our copy of it");
-            progress.groups().told.insert((master_key, change.version));
-        }
+        let mut brought = update_group_to::<S::Error>(
+            groups_manager,
+            progress,
+            master_key,
+            local.clone(),
+            change.version,
+            Some(change),
+            self_aci,
+        )
+        .await?;
+        progress.mark_if_someone_left(master_key, local.as_ref(), &brought.group);
+        brought.store(store, progress, master_key).await
+    };
+    if let Err(error) = applied.await {
+        warn!(%error, "changed the group but could not update our copy of it");
+        progress.groups().told.insert((master_key, change.version));
     }
 }
 
@@ -769,7 +871,9 @@ pub(super) async fn save_left<S: Store>(
 }
 
 /// Stores a group unless a newer one was stored meanwhile, with the settings only this
-/// device knows as they are now. Returns the one that is stored.
+/// device knows as they are now. Returns the one that is stored. The caller holds
+/// [`QueueProgress::moving`], as does everything that changes a stored group, or it could
+/// be put back at an older version in between.
 async fn save_newer<S: Store>(
     store: &S,
     master_key: GroupMasterKeyBytes,
@@ -1187,6 +1291,27 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_version_that_does_not_exist_does_not_stop_the_judging() {
+        let newest = || group(7, &[us(), a()]);
+        let claim = |revision, change| ToStore::asked_for(revision, &newest(), change);
+        assert_eq!(claim(7, None), ToStore::Version);
+        assert_eq!(claim(999, None), ToStore::FalseClaim);
+        // The server signed it, so it is the server that is behind.
+        assert_eq!(claim(8, Some(&removing(8, b()))), ToStore::Newest);
+
+        let progress = QueueProgress::default();
+        progress.reading();
+        let lied = Brought::with(newest(), vec![], ToStore::FalseClaim);
+        assert!(lied.judges(&progress, &KEY));
+        progress.mark_ahead(KEY);
+        assert!(
+            lied.judges(&progress, &KEY),
+            "even in a group that is ahead"
+        );
+        assert!(!Brought::with(newest(), vec![], ToStore::Newest).judges(&progress, &KEY));
+    }
+
+    #[test]
     fn an_edit_marks_the_group_only_when_someone_is_gone() {
         let progress = QueueProgress::default();
         let before = group(4, &[us(), a()]);
@@ -1275,6 +1400,10 @@ mod tests {
     mod comparing {
         use super::*;
 
+        fn compare(before: Option<&Group>, after: Group, change: Option<&GroupChanges>) -> Brought {
+            compared(KEY, before, after, ToStore::Newest, change, us())
+        }
+
         fn told(brought: &Brought) -> Vec<GroupChange> {
             let read = |missed: &MissedChange| {
                 assert_eq!((missed.editor, missed.revision), (UNKNOWN_EDITOR, None));
@@ -1291,7 +1420,7 @@ mod tests {
             let before = group(4, &[us(), a(), b()]);
             let mut after = group(8, &[us(), a()]);
             after.title = before.title.clone();
-            let brought = compared(KEY, Some(&before), after, Some(&removing(8, b())), us());
+            let brought = compare(Some(&before), after, Some(&removing(8, b())));
             assert!(matches!(told(&brought)[..], [GroupChange::DeleteMember(gone)] if gone == b()));
             assert!(brought.covers_message);
         }
@@ -1301,11 +1430,11 @@ mod tests {
             let before = group(4, &[us(), a()]);
             let mut denied = before.clone();
             denied.mark_denied(us());
-            let brought = compared(KEY, Some(&before), denied.clone(), None, us());
+            let brought = compare(Some(&before), denied.clone(), None);
             assert!(
                 matches!(told(&brought)[..], [GroupChange::DeleteMember(gone)] if gone == us())
             );
-            let again = compared(KEY, Some(&denied), denied.clone(), None, us());
+            let again = compare(Some(&denied), denied.clone(), None);
             assert!(told(&again).is_empty() && !again.covers_message);
         }
 
@@ -1313,19 +1442,19 @@ mod tests {
         fn coming_back_tells_only_that() {
             let before = group(4, &[a(), b()]);
             let after = group(20, &[us(), a()]);
-            let brought = compared(KEY, Some(&before), after.clone(), None, us());
+            let brought = compare(Some(&before), after.clone(), None);
             assert!(matches!(&told(&brought)[..], [GroupChange::NewMember(m)] if m.aci == us()));
-            let by_message = compared(KEY, Some(&before), after, Some(&removing(20, b())), us());
+            let by_message = compare(Some(&before), after, Some(&removing(20, b())));
             assert!(told(&by_message).is_empty() && !by_message.covers_message);
         }
 
         #[test]
         fn a_group_new_to_us_has_nothing_to_compare() {
             let after = group(8, &[us(), a()]);
-            assert!(told(&compared(KEY, None, after.clone(), None, us())).is_empty());
+            assert!(told(&compare(None, after.clone(), None)).is_empty());
             let mut stub = group(0, &[]);
             stub.needs_hydration = true;
-            assert!(told(&compared(KEY, Some(&stub), after, None, us())).is_empty());
+            assert!(told(&compare(Some(&stub), after, None)).is_empty());
         }
     }
 

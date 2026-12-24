@@ -989,8 +989,7 @@ impl<S: Store> Manager<S, Registered> {
             .ok_or(Error::UnknownGroup)
     }
 
-    /// Brings the stored group to `revision`, saves what others had changed in it as
-    /// messages from right before `started`, and has the receive loop yield them.
+    /// [`catch_up_for_edit`] with what this manager holds.
     async fn catch_up_group_for_edit(
         &self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
@@ -998,8 +997,12 @@ impl<S: Store> Manager<S, Registered> {
         revision: u32,
         started: u64,
     ) -> Result<(), Error<S::Error>> {
-        let found = catch_up_for_edit(
-            &self.store,
+        // First, so that nothing slow comes between showing what others changed and
+        // storing the group.
+        let mut websocket = self.identified_websocket(false).await?;
+        catch_up_for_edit(
+            &mut self.store.clone(),
+            &mut websocket,
             groups_manager,
             &self.state.queue_progress,
             *master_key_bytes,
@@ -1007,26 +1010,7 @@ impl<S: Store> Manager<S, Registered> {
             started,
             self.state.data.service_ids.aci(),
         )
-        .await?;
-        if found.is_empty() {
-            return Ok(());
-        }
-        // Our copy has moved, so nothing else will show these: yield them regardless.
-        match self.identified_websocket(false).await {
-            Ok(mut websocket) => {
-                let mut store = self.store.clone();
-                for change in &found {
-                    if let Err(error) =
-                        save_message(&mut store, &mut websocket, change.clone(), None).await
-                    {
-                        error!(%error, "error saving a group change found by an edit");
-                    }
-                }
-            }
-            Err(error) => error!(%error, "could not save the group changes found by an edit"),
-        }
-        self.state.queue_progress.found_by_edit(found);
-        Ok(())
+        .await
     }
 
     async fn apply_own_group_change(
@@ -2408,6 +2392,7 @@ impl<S: Store> Manager<S, Registered> {
         master_key: GroupMasterKeyBytes,
         edit: impl FnOnce(&mut Group),
     ) -> Result<(), Error<S::Error>> {
+        let _moving = self.state.queue_progress.moving(&master_key).await;
         let mut group = self.stored_group(&master_key).await?;
         edit(&mut group);
         self.store.save_group(master_key, group).await?;
@@ -4437,13 +4422,8 @@ async fn refresh_group<S: Store>(
     }
 }
 
-/// Stores the newest state of a group, for hydration, for a send, and for the receive
-/// path when the group log is refused. The credential is checked before the group so
-/// that an unauthorised account surfaces as `Unauthorized` from here rather than as
-/// every group refusing it — 401 and 403 both arrive as that variant. A group the
-/// server refuses (403, or 404 for one that no longer exists) is what Signal-Desktop
-/// records as left: the local copy minus this account, and no longer waiting for a
-/// hydration that will never come.
+/// Fetches the newest state of a group and stores it, for hydration and for a send. The
+/// caller must not hold [`QueueProgress::moving`]: this takes it, once it has the state.
 pub(super) async fn fetch_and_store_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentials>,
@@ -4452,6 +4432,37 @@ pub(super) async fn fetch_and_store_group<S: Store>(
     local: Option<Group>,
     self_aci: Aci,
 ) -> Result<Option<Group>, Error<S::Error>> {
+    let group = match fetch_newest_group(groups_manager, master_key, local, self_aci).await? {
+        Newest::State(group) | Newest::Refused(Some(group)) => group,
+        Newest::Refused(None) => {
+            warn!("the group is no longer stored; nothing to record");
+            return Ok(None);
+        }
+    };
+    let _moving = progress.moving(&master_key).await;
+    save_newest(store, progress, master_key, group)
+        .await
+        .map(Some)
+}
+
+/// What the server says of a group when asked for its newest state.
+pub(super) enum Newest {
+    State(Group),
+    /// The server refuses the group (403, or 404 for one that no longer exists): what
+    /// Signal-Desktop records as left. That is the local copy, if there is one, minus
+    /// this account, and no longer waiting for a hydration that will never come.
+    Refused(Option<Group>),
+}
+
+/// Fetches the newest state of a group, without storing it. The credential is checked
+/// before the group so that an unauthorised account surfaces as `Unauthorized` from here
+/// rather than as every group refusing it — 401 and 403 both arrive as that variant.
+pub(super) async fn fetch_newest_group<E: std::error::Error>(
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    master_key: GroupMasterKeyBytes,
+    local: Option<Group>,
+    self_aci: Aci,
+) -> Result<Newest, Error<E>> {
     // Seeded from the OS rather than `rand::rng()` so the future stays `Send`: a
     // `ThreadRng` temporary living across the awaits below would make this future,
     // and everything calling it, `!Send` for no reason.
@@ -4463,23 +4474,17 @@ pub(super) async fn fetch_and_store_group<S: Store>(
         )
         .await?;
 
-    let group =
-        match fetch_group::<S::Error>(groups_manager, &mut csprng, master_key.as_ref()).await {
-            Ok(server) => Group::from_server(server, local.as_ref()),
-            Err(Error::ServiceError(ServiceError::Unauthorized | ServiceError::NotFoundError)) => {
-                info!("the group server refused the group; recording it as left");
-                let Some(mut denied) = local else {
-                    warn!("the group is no longer stored; nothing to record");
-                    return Ok(None);
-                };
-                denied.mark_denied(self_aci);
-                denied
-            }
-            Err(e) => return Err(e),
-        };
-    save_newest(store, progress, master_key, group)
-        .await
-        .map(Some)
+    match fetch_group::<E>(groups_manager, &mut csprng, master_key.as_ref()).await {
+        Ok(server) => Ok(Newest::State(Group::from_server(server, local.as_ref()))),
+        Err(Error::ServiceError(ServiceError::Unauthorized | ServiceError::NotFoundError)) => {
+            info!("the group server refused the group; it counts as left");
+            Ok(Newest::Refused(local.map(|mut left| {
+                left.mark_denied(self_aci);
+                left
+            })))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The sync message body that tells the other devices about an install or a
@@ -4852,7 +4857,7 @@ pub(super) async fn group_by_id<S: Store>(
     }
 }
 
-async fn save_message<S: Store>(
+pub(super) async fn save_message<S: Store>(
     store: &mut S,
     identified_websocket: &mut websocket::SignalWebSocket<websocket::Identified>,
     message: Content,
