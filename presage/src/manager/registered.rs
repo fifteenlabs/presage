@@ -767,7 +767,7 @@ impl<S: Store> Manager<S, Registered> {
                     .await?,
             ),
         };
-        let _moving = progress.moving().await;
+        let _moving = progress.moving(master_key_bytes).await;
         let local = self.stored_group(master_key_bytes).await?;
         let clearing = update
             .member_label_access
@@ -874,7 +874,7 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
             (candidates, Some(server))
         };
-        let _moving = progress.moving().await;
+        let _moving = progress.moving(master_key_bytes).await;
         let base = match &server {
             Some(server) => {
                 self.catch_up_group_for_edit(
@@ -943,7 +943,7 @@ impl<S: Store> Manager<S, Registered> {
         let progress = self.state.queue_progress.clone();
         progress.until_read_for_edit().await?;
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let _moving = progress.moving().await;
+        let _moving = progress.moving(master_key_bytes).await;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         let pending_self = local.is_pending(ServiceId::from(self_aci));

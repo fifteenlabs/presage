@@ -11,7 +11,8 @@
 //! message carries, from the log, or by comparing the two copies. A change our copy
 //! already had is not shown again, whoever sends it.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use libsignal_service::{
 };
 use rand::{rngs::StdRng, SeedableRng};
 use tokio::{
-    sync::{watch, Notify},
+    sync::{watch, Notify, OwnedMutexGuard},
     time::{error::Elapsed, timeout},
 };
 use tracing::{debug, trace, warn};
@@ -76,9 +77,9 @@ pub(crate) struct QueueProgress(Arc<Shared>);
 struct Shared {
     phase: watch::Sender<Phase>,
     groups: Mutex<Groups>,
-    /// Held while a stored group moves, so that the receive loop and an edit don't both
-    /// show what they find on the way.
-    moving: tokio::sync::Mutex<()>,
+    /// One lock per group, held while the stored copy moves, so that the receive loop and
+    /// an edit don't both show what they find on the way.
+    moving: Mutex<HashMap<GroupMasterKeyBytes, Arc<tokio::sync::Mutex<()>>>>,
     /// What edits found others had changed: saved, for the receive loop to yield.
     found: Mutex<VecDeque<Content>>,
     found_more: Notify,
@@ -174,11 +175,42 @@ impl QueueProgress {
         matches!(*self.0.phase.borrow(), Phase::Reading(_))
     }
 
-    /// Waits for whoever is moving a stored group. An edit holds this from the version it
-    /// builds on until its change is stored, as Signal-Desktop runs edits and messages of
-    /// a chat in one queue. It must not wait for the queue to be read meanwhile.
-    pub(crate) async fn moving(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.0.moving.lock().await
+    /// Waits for whoever is moving this stored group. An edit holds this from the version
+    /// it builds on until its change is stored. It must not wait for the queue to be read
+    /// meanwhile: a message that brings a newer version waits for the edit.
+    pub(crate) async fn moving(&self, master_key: &GroupMasterKeyBytes) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut moving = self.0.moving.lock().expect("moving groups lock poisoned");
+            moving.entry(*master_key).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+
+    /// The stored group for a message that names `revision`, and the right to move it when
+    /// it has to. A message our copy is new enough for doesn't wait for an edit in
+    /// progress, as in Signal-iOS: its sender may be who the edit takes out, and was still
+    /// a member when the message came. Signal-Desktop makes it wait, and drops it.
+    async fn stored_for_message<F>(
+        &self,
+        master_key: &GroupMasterKeyBytes,
+        revision: Option<u32>,
+        load: impl Fn() -> F,
+    ) -> (Option<Group>, Option<OwnedMutexGuard<()>>)
+    where
+        F: Future<Output = Option<Group>>,
+    {
+        let stored = load().await;
+        let stays = revision.is_none_or(|revision| {
+            stored
+                .as_ref()
+                .is_some_and(|stored| has_reached(stored, revision))
+        });
+        if stays {
+            return (stored, None);
+        }
+        let moving = self.moving(master_key).await;
+        // It may have moved while we waited.
+        (load().await, Some(moving))
     }
 
     pub(super) fn found_by_edit(&self, changes: Vec<Content>) {
@@ -312,11 +344,12 @@ pub(super) async fn update_group_of<S: Store>(
     }) else {
         return GroupUpdated::default();
     };
-    let _moving = progress.moving().await;
-    let stored = load_group(store, master_key).await;
-    let is_old = change.is_some_and(|change| is_old(stored.as_ref(), change));
     // A signed change says for sure that its version exists; the rest is the sender's word.
     let revision = context.revision.max(change.map(|change| change.version));
+    let (stored, _moving) = progress
+        .stored_for_message(&master_key, revision, || load_group(store, master_key))
+        .await;
+    let is_old = change.is_some_and(|change| is_old(stored.as_ref(), change));
     let Brought {
         group,
         missed,
@@ -1162,6 +1195,35 @@ mod tests {
         assert!(!progress.is_ahead(&KEY));
         progress.mark_if_someone_left(KEY, Some(&before), &group(5, &[us()]));
         assert!(progress.is_ahead(&KEY));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_message_that_moves_the_group_waits_for_an_edit() {
+        let progress = QueueProgress::default();
+        let stored = Mutex::new(group(5, &[us(), a(), b()]));
+        let load = || async { Some(stored.lock().unwrap().clone()) };
+        let limit = Duration::from_secs(1);
+        let edit = progress.moving(&KEY).await;
+
+        for revision in [None, Some(4), Some(5)] {
+            let (group, moving) = timeout(limit, progress.stored_for_message(&KEY, revision, load))
+                .await
+                .expect("our copy is new enough");
+            assert!(group.unwrap().is_member(b()), "{revision:?}");
+            assert!(moving.is_none(), "{revision:?}");
+        }
+        timeout(limit, progress.stored_for_message(&[8; 32], Some(6), load))
+            .await
+            .expect("another group isn't held up");
+
+        let newer = progress.stored_for_message(&KEY, Some(6), load);
+        tokio::pin!(newer);
+        assert!(timeout(limit, &mut newer).await.is_err(), "waits");
+        *stored.lock().unwrap() = group(6, &[us(), a()]);
+        drop(edit);
+        let (group, moving) = newer.await;
+        assert!(!group.unwrap().is_member(b()), "read again after the wait");
+        assert!(moving.is_some());
     }
 
     #[tokio::test]
