@@ -1603,7 +1603,11 @@ impl<S: Store> Manager<S, Registered> {
                                         if notices.is_empty() {
                                             continue;
                                         }
-                                        return Some((Received::ChatNotices(notices), state));
+                                        let at = content.metadata.client_timestamp;
+                                        return Some((
+                                            Received::ChatNotices { at, notices },
+                                            state,
+                                        ));
                                     }
 
                                     if let ContentBody::SynchronizeMessage(SyncMessage {

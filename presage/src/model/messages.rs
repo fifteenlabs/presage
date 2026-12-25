@@ -47,8 +47,11 @@ pub enum Received {
     PeerDecryptionError { sender: ServiceId },
 
     /// Another of our devices blocked, unblocked, accepted or reported someone.
-    /// The store already has the change.
-    ChatNotices(ChatNotices),
+    /// `at` is when they did it, which can be long ago if we were offline.
+    ChatNotices {
+        at: chrono::DateTime<chrono::Utc>,
+        notices: ChatNotices,
+    },
 
     /// Incoming decrypted message with metadata and content
     Content(Box<Content>),

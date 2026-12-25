@@ -2,7 +2,8 @@
 //!
 //! The storage service carries the same state, so what is applied here is not
 //! marked as owing it a write: it only takes effect sooner, and the next storage
-//! sync corrects it if it was wrong.
+//! sync corrects it if it was wrong. A contact that already owes it one is left
+//! to that sync: a change applied here would be published as if made here.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -190,9 +191,14 @@ async fn apply_response<S: Store>(
         if aci == own_aci {
             return Ok(Vec::new());
         }
+        let left_alone = queued
+            || store
+                .contacts_needing_storage_sync()
+                .await?
+                .contains(&ServiceId::Aci(aci));
         let mut notices = Vec::new();
         change_contact(store, aci, |now| {
-            let (next, shown) = respond(now, response.r#type(), queued);
+            let (next, shown) = respond(now, response.r#type(), left_alone);
             notices = shown;
             next
         })
@@ -275,17 +281,26 @@ async fn apply_list<S: Store>(
     };
     let contacts = store.contacts().await?.collect::<Result<Vec<_>, _>>()?;
     let groups = store.groups().await?.collect::<Result<Vec<_>, _>>()?;
+    let owed = store.contacts_needing_storage_sync().await?;
 
     let mut notices = Vec::new();
     for (uuid, blocked) in changed_contacts(contacts, acis, &list.numbers, own_aci) {
         let aci = Aci::from(uuid);
-        change_contact(store, aci, |now| now.after_list(blocked)).await?;
-        notices.push((aci, ChatNotice::from_blocked(blocked)));
+        if owed.contains(&ServiceId::Aci(aci)) {
+            continue;
+        }
+        match change_contact(store, aci, |now| now.after_list(blocked)).await {
+            Ok(()) => notices.push((aci, ChatNotice::from_blocked(blocked))),
+            Err(error) => warn!(%error, "could not apply a blocked list to a contact"),
+        }
     }
     for (master_key, group) in groups {
         let blocked = list.group_ids.contains(&group_id(master_key));
         if group.blocked != blocked {
-            change_group(store, progress, master_key, |now| now.after_list(blocked)).await?;
+            let change = |now: Standing| now.after_list(blocked);
+            if let Err(error) = change_group(store, progress, master_key, change).await {
+                warn!(%error, "could not apply a blocked list to a group");
+            }
         }
     }
     Ok(notices)
