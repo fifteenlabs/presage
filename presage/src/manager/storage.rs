@@ -661,9 +661,6 @@ impl<S: Store> Manager<S, Registered> {
             count = pending.len(),
             "storage manifest: publishing pending contact records"
         );
-        // Each row is compared with its record as a whole, so one read before
-        // catching up would publish what another device has since changed.
-        self.sync_storage_service().await?;
 
         for service_id in pending {
             if let Err(e) = self.push_contact_record(&service_id).await {
@@ -684,6 +681,9 @@ impl<S: Store> Manager<S, Registered> {
                 .await?;
             return Ok(());
         };
+        // Catching up can bring a newer record than this row was read with. What
+        // the row didn't owe by now is another device's change, not ours.
+        let owed = pending_publish_intent(&self.store, service_id, &contact, true).await;
         match self
             .update_storage_record(&StorageRecordKey::Contact(*service_id), |record| {
                 // One closure settles every publishable field — the pending
@@ -691,7 +691,7 @@ impl<S: Store> Manager<S, Registered> {
                 // clear the flag another still needs. `PendingPublish::diff`
                 // is the shared enumeration of those fields, so this writes
                 // exactly what the merge guard protects.
-                let diff = PendingPublish::diff(record, &contact)?;
+                let diff = PendingPublish::diff(record, &contact)?.only(owed);
                 diff.any().then(|| diff.apply(record, &contact)).transpose()
             })
             .await
@@ -1304,6 +1304,15 @@ impl PendingPublish {
             whitelisted: a.whitelisted != b.whitelisted,
             muted: a.muted_until_timestamp != b.muted_until_timestamp,
             archived: a.archived != b.archived,
+        }
+    }
+
+    fn only(self, owed: Self) -> Self {
+        Self {
+            blocked: self.blocked && owed.blocked,
+            whitelisted: self.whitelisted && owed.whitelisted,
+            muted: self.muted && owed.muted,
+            archived: self.archived && owed.archived,
         }
     }
 
@@ -2495,6 +2504,20 @@ mod tests {
 
         assert!(incoming.blocked, "the pending block was reverted");
         assert!(preserved.contains(&"blocked"));
+    }
+
+    #[test]
+    fn a_publish_leaves_what_it_did_not_owe_as_the_newer_record_has_it() {
+        let owed = PendingPublish {
+            muted: true,
+            ..Default::default()
+        };
+        let changed = PendingPublish {
+            whitelisted: true,
+            muted: true,
+            ..Default::default()
+        };
+        assert_eq!(changed.only(owed), owed);
     }
 
     #[test]

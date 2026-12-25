@@ -2,8 +2,9 @@
 //!
 //! The storage service carries the same state, so what is applied here is not
 //! marked as owing it a write: it only takes effect sooner, and the next storage
-//! sync corrects it if it was wrong. A contact that already owes it one is left
-//! to that sync: a change applied here would be published as if made here.
+//! sync corrects it if it was wrong. It goes into the contact's stored record
+//! too: what a contact owes is where the two differ, so a mute still waiting to
+//! be published would otherwise take this along as if it were made here.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -29,6 +30,7 @@ use tracing::{debug, warn};
 use super::group_updates::QueueProgress;
 use crate::{
     model::{contacts::Contact, groups::Group},
+    storage_record::{set_contact_blocked, set_contact_whitelisted, StorageRecordEditError},
     store::Store,
 };
 
@@ -94,6 +96,11 @@ impl Standing {
             blocked: group.blocked,
             whitelisted: group.whitelisted,
         }
+    }
+
+    fn in_record(self, record: &[u8]) -> Result<Vec<u8>, StorageRecordEditError> {
+        let record = set_contact_blocked(record, self.blocked)?;
+        set_contact_whitelisted(&record, self.whitelisted)
     }
 
     pub(super) fn apply_to(self, contact: &mut Contact) {
@@ -191,14 +198,9 @@ async fn apply_response<S: Store>(
         if aci == own_aci {
             return Ok(Vec::new());
         }
-        let left_alone = queued
-            || store
-                .contacts_needing_storage_sync()
-                .await?
-                .contains(&ServiceId::Aci(aci));
         let mut notices = Vec::new();
         change_contact(store, aci, |now| {
-            let (next, shown) = respond(now, response.r#type(), left_alone);
+            let (next, shown) = respond(now, response.r#type(), queued);
             notices = shown;
             next
         })
@@ -226,8 +228,9 @@ async fn change_contact<S: Store>(
     aci: Aci,
     change: impl FnOnce(Standing) -> Standing,
 ) -> Result<(), S::ContentsStoreError> {
+    let id = ServiceId::Aci(aci);
     let mut contact = store
-        .contact_by_id(&ServiceId::Aci(aci))
+        .contact_by_id(&id)
         .await?
         .unwrap_or_else(|| Contact::minimal(Uuid::from(aci)));
     let now = Standing::of(&contact);
@@ -235,6 +238,15 @@ async fn change_contact<S: Store>(
     if next != now {
         next.apply_to(&mut contact);
         store.save_contact(&contact).await?;
+        if let Some(mut identity) = store.contact_storage_identity(&id).await? {
+            match next.in_record(&identity.record) {
+                Ok(record) => {
+                    identity.record = record;
+                    store.save_contact_storage_identity(&id, &identity).await?;
+                }
+                Err(error) => warn!(%error, "could not update a contact's stored record"),
+            }
+        }
     }
     Ok(())
 }
@@ -281,14 +293,10 @@ async fn apply_list<S: Store>(
     };
     let contacts = store.contacts().await?.collect::<Result<Vec<_>, _>>()?;
     let groups = store.groups().await?.collect::<Result<Vec<_>, _>>()?;
-    let owed = store.contacts_needing_storage_sync().await?;
 
     let mut notices = Vec::new();
     for (uuid, blocked) in changed_contacts(contacts, acis, &list.numbers, own_aci) {
         let aci = Aci::from(uuid);
-        if owed.contains(&ServiceId::Aci(aci)) {
-            continue;
-        }
         match change_contact(store, aci, |now| now.after_list(blocked)).await {
             Ok(()) => notices.push((aci, ChatNotice::from_blocked(blocked))),
             Err(error) => warn!(%error, "could not apply a blocked list to a contact"),
@@ -352,6 +360,11 @@ pub(super) fn group_id(master_key: GroupMasterKeyBytes) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use libsignal_service::{
+        prelude::ProtobufMessage,
+        proto::{storage_record::Record, ContactRecord, StorageRecord},
+    };
+
     use chrono::TimeDelta;
 
     use super::*;
@@ -484,6 +497,26 @@ mod tests {
             [(1, true), (2, false), (4, true), (6, true)]
                 .map(|(id, blocked)| (Uuid::from_u128(id), blocked))
         );
+    }
+
+    #[test]
+    fn a_stored_record_takes_the_change_and_keeps_the_rest() {
+        let record = StorageRecord {
+            record: Some(Record::Contact(ContactRecord {
+                whitelisted: true,
+                muted_until_timestamp: 7,
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        let edited = BLOCKED.in_record(&record).unwrap();
+        let Some(Record::Contact(contact)) =
+            StorageRecord::decode(edited.as_slice()).unwrap().record
+        else {
+            panic!("not a contact");
+        };
+        assert!(contact.blocked && !contact.whitelisted);
+        assert_eq!(contact.muted_until_timestamp, 7);
     }
 
     #[test]
