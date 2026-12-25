@@ -1693,16 +1693,7 @@ impl<S: Store> Manager<S, Registered> {
                                                             state.message_sender.clone();
                                                         tokio::task::spawn_local(async move {
                                                             let result = message_sender
-                                                                .send_sync_message(SyncMessage {
-                                                                    content: Some(
-                                                                        SyncContent::Blocked(
-                                                                            blocked,
-                                                                        ),
-                                                                    ),
-                                                                    ..SyncMessage::with_padding(
-                                                                        &mut rand::rng(),
-                                                                    )
-                                                                })
+                                                                .send_sync_message(blocked)
                                                                 .await;
 
                                                             if let Err(error) = result {
@@ -4013,14 +4004,17 @@ fn session_retry_context(envelope: &libsignal_service::proto::Envelope) -> Optio
     })
 }
 
-fn message_request_response(aci: Aci, response: MessageRequestResponseType) -> SyncContent {
+fn message_request_response(
+    aci: Aci,
+    response: MessageRequestResponseType,
+) -> sync_message::MessageRequestResponse {
     let uuid = Uuid::from(aci);
-    SyncContent::MessageRequestResponse(sync_message::MessageRequestResponse {
+    sync_message::MessageRequestResponse {
         thread_aci: Some(uuid.to_string()),
         thread_aci_binary: Some(uuid.into_bytes().to_vec()),
         group_id: None,
         r#type: Some(response.into()),
-    })
+    }
 }
 
 /// Everything blocked, as a `Blocked` sync message.
@@ -6262,11 +6256,8 @@ mod tests {
         #[test]
         fn a_block_names_only_its_own_chat() {
             let uuid = Uuid::from_u128(1);
-            let SyncContent::MessageRequestResponse(message) =
-                message_request_response(uuid.into(), MessageRequestResponseType::BlockAndSpam)
-            else {
-                panic!("not a message request response");
-            };
+            let message =
+                message_request_response(uuid.into(), MessageRequestResponseType::BlockAndSpam);
             assert_eq!(message.r#type(), MessageRequestResponseType::BlockAndSpam);
             assert_eq!(message.thread_aci, Some(uuid.to_string()));
             assert_eq!(message.thread_aci_binary, Some(uuid.as_bytes().to_vec()));

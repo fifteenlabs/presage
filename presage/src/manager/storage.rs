@@ -21,9 +21,7 @@ use libsignal_service::{
     master_key::StorageServiceKey,
     prelude::{ProfileKey, ProtobufMessage, Uuid},
     proto::{
-        manifest_record, storage_record,
-        sync_message::{self, Content as SyncContent},
-        ManifestRecord, StorageRecord, SyncMessage,
+        manifest_record, storage_record, sync_message, ManifestRecord, StorageRecord, SyncMessage,
     },
     protocol::{Aci, ServiceId},
     push_service::PushService,
@@ -96,9 +94,9 @@ impl<S: Store> Manager<S, Registered> {
     /// here costs propagation delay, not correctness.
     pub(super) async fn notify_fetch_latest(&mut self, kind: sync_message::fetch_latest::Type) {
         self.send_best_effort_sync(
-            SyncContent::FetchLatest(sync_message::FetchLatest {
+            sync_message::FetchLatest {
                 r#type: Some(kind.into()),
-            }),
+            },
             kind,
         )
         .await
@@ -108,7 +106,7 @@ impl<S: Store> Manager<S, Registered> {
     /// delay: a failure is logged as `kind`, never returned.
     pub(super) async fn send_best_effort_sync(
         &mut self,
-        content: SyncContent,
+        message: impl Into<SyncMessage>,
         kind: impl std::fmt::Debug,
     ) {
         let mut sender = match self.new_message_sender().await {
@@ -119,10 +117,6 @@ impl<S: Store> Manager<S, Registered> {
             }
         };
 
-        let message = SyncMessage {
-            content: Some(content),
-            ..SyncMessage::with_padding(&mut rand::rng())
-        };
         if let Err(e) = sender.send_sync_message(message).await {
             warn!(%e, ?kind, "notifying other devices failed");
         }

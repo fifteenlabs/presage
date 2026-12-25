@@ -26,7 +26,10 @@ use libsignal_service::{
 use tracing::{debug, warn};
 
 use super::group_updates::QueueProgress;
-use crate::{model::contacts::Contact, store::Store};
+use crate::{
+    model::{contacts::Contact, groups::Group},
+    store::Store,
+};
 
 /// Something another of our devices did to a one-to-one chat, to show in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,13 @@ impl Standing {
         Self {
             blocked: contact.blocked,
             whitelisted: contact.whitelisted,
+        }
+    }
+
+    fn of_group(group: &Group) -> Self {
+        Self {
+            blocked: group.blocked,
+            whitelisted: group.whitelisted,
         }
     }
 
@@ -180,16 +190,13 @@ async fn apply_response<S: Store>(
         if aci == own_aci {
             return Ok(Vec::new());
         }
-        let mut contact = store
-            .contact_by_id(&ServiceId::Aci(aci))
-            .await?
-            .unwrap_or_else(|| Contact::minimal(Uuid::from(aci)));
-        let now = Standing::of(&contact);
-        let (next, notices) = respond(now, response.r#type(), queued);
-        if next != now {
-            next.apply_to(&mut contact);
-            store.save_contact(&contact).await?;
-        }
+        let mut notices = Vec::new();
+        change_contact(store, aci, |now| {
+            let (next, shown) = respond(now, response.r#type(), queued);
+            notices = shown;
+            next
+        })
+        .await?;
         return Ok(notices.into_iter().map(|notice| (aci, notice)).collect());
     }
 
@@ -206,22 +213,47 @@ async fn apply_response<S: Store>(
     Ok(Vec::new())
 }
 
-/// Reads the group only once nothing else is moving it, so an older copy is
-/// never saved over a newer one.
+/// Reads the contact right before saving it, so little else can change it in
+/// between.
+async fn change_contact<S: Store>(
+    store: &mut S,
+    aci: Aci,
+    change: impl FnOnce(Standing) -> Standing,
+) -> Result<(), S::ContentsStoreError> {
+    let mut contact = store
+        .contact_by_id(&ServiceId::Aci(aci))
+        .await?
+        .unwrap_or_else(|| Contact::minimal(Uuid::from(aci)));
+    let now = Standing::of(&contact);
+    let next = change(now);
+    if next != now {
+        next.apply_to(&mut contact);
+        store.save_contact(&contact).await?;
+    }
+    Ok(())
+}
+
+/// Reads the group again once nothing else is moving it, so an older copy is
+/// never saved over a newer one. A change that does nothing doesn't wait for
+/// that: an edit can hold the receive loop up for as long as its requests take.
 async fn change_group<S: Store>(
     store: &mut S,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
-    change: impl FnOnce(Standing) -> Standing,
+    change: impl Fn(Standing) -> Standing,
 ) -> Result<(), S::ContentsStoreError> {
+    let stays = store.group(master_key).await?.is_none_or(|group| {
+        let now = Standing::of_group(&group);
+        change(now) == now
+    });
+    if stays {
+        return Ok(());
+    }
     let _moving = progress.moving(&master_key).await;
     let Some(mut group) = store.group(master_key).await? else {
         return Ok(());
     };
-    let now = Standing {
-        blocked: group.blocked,
-        whitelisted: group.whitelisted,
-    };
+    let now = Standing::of_group(&group);
     let next = change(now);
     if next != now {
         group.blocked = next.blocked;
@@ -245,12 +277,10 @@ async fn apply_list<S: Store>(
     let groups = store.groups().await?.collect::<Result<Vec<_>, _>>()?;
 
     let mut notices = Vec::new();
-    for contact in changed_contacts(contacts, acis, &list.numbers, own_aci) {
-        store.save_contact(&contact).await?;
-        notices.push((
-            Aci::from(contact.uuid),
-            ChatNotice::from_blocked(contact.blocked),
-        ));
+    for (uuid, blocked) in changed_contacts(contacts, acis, &list.numbers, own_aci) {
+        let aci = Aci::from(uuid);
+        change_contact(store, aci, |now| now.after_list(blocked)).await?;
+        notices.push((aci, ChatNotice::from_blocked(blocked)));
     }
     for (master_key, group) in groups {
         let blocked = list.group_ids.contains(&group_id(master_key));
@@ -277,11 +307,11 @@ fn changed_contacts(
     mut acis: HashSet<Uuid>,
     numbers: &[String],
     own_aci: Aci,
-) -> Vec<Contact> {
+) -> Vec<(Uuid, bool)> {
     let own = Uuid::from(own_aci);
     acis.remove(&own);
     let mut changed = Vec::new();
-    for mut contact in contacts {
+    for contact in contacts {
         if contact.uuid == own {
             continue;
         }
@@ -292,16 +322,10 @@ fn changed_contacts(
                 .as_ref()
                 .is_some_and(|number| numbers.contains(&number.to_string()));
         if contact.blocked != blocked {
-            Standing::of(&contact)
-                .after_list(blocked)
-                .apply_to(&mut contact);
-            changed.push(contact);
+            changed.push((contact.uuid, blocked));
         }
     }
-    changed.extend(acis.into_iter().map(|uuid| Contact {
-        blocked: true,
-        ..Contact::minimal(uuid)
-    }));
+    changed.extend(acis.into_iter().map(|uuid| (uuid, true)));
     changed
 }
 
@@ -439,20 +463,19 @@ mod tests {
             &["+14155550123".to_owned()],
             Uuid::from_u128(99).into(),
         );
-        changed.sort_by_key(|contact| contact.uuid);
-        let changed: Vec<_> = changed
-            .iter()
-            .map(|contact| (contact.uuid.as_u128(), contact.blocked, contact.whitelisted))
-            .collect();
+        changed.sort();
         assert_eq!(
             changed,
-            [
-                (1, true, false),
-                (2, false, false),
-                (4, true, false),
-                (6, true, false)
-            ]
+            [(1, true), (2, false), (4, true), (6, true)]
+                .map(|(id, blocked)| (Uuid::from_u128(id), blocked))
         );
+    }
+
+    #[test]
+    fn a_list_never_turns_profile_sharing_on() {
+        assert_eq!(TRUSTED.after_list(true), BLOCKED);
+        assert_eq!(BLOCKED.after_list(false), STRANGER);
+        assert_eq!(TRUSTED.after_list(false), TRUSTED);
     }
 
     #[test]
