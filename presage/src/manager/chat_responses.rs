@@ -69,6 +69,15 @@ impl Standing {
         }
     }
 
+    /// A list turns profile sharing off for who it blocks, but doesn't turn it
+    /// on again for who it unblocks.
+    fn after_list(self, blocked: bool) -> Self {
+        Self {
+            blocked,
+            whitelisted: self.whitelisted && !blocked,
+        }
+    }
+
     pub(super) fn of(contact: &Contact) -> Self {
         Self {
             blocked: contact.blocked,
@@ -246,14 +255,7 @@ async fn apply_list<S: Store>(
     for (master_key, group) in groups {
         let blocked = list.group_ids.contains(&group_id(master_key));
         if group.blocked != blocked {
-            change_group(store, progress, master_key, |now| {
-                if now.blocked == blocked {
-                    now
-                } else {
-                    Standing::from_blocked(blocked)
-                }
-            })
-            .await?;
+            change_group(store, progress, master_key, |now| now.after_list(blocked)).await?;
         }
     }
     Ok(notices)
@@ -290,7 +292,9 @@ fn changed_contacts(
                 .as_ref()
                 .is_some_and(|number| numbers.contains(&number.to_string()));
         if contact.blocked != blocked {
-            Standing::from_blocked(blocked).apply_to(&mut contact);
+            Standing::of(&contact)
+                .after_list(blocked)
+                .apply_to(&mut contact);
             changed.push(contact);
         }
     }
@@ -444,7 +448,7 @@ mod tests {
             changed,
             [
                 (1, true, false),
-                (2, false, true),
+                (2, false, false),
                 (4, true, false),
                 (6, true, false)
             ]
