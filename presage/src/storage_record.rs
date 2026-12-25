@@ -65,6 +65,8 @@ const ACCOUNT_RECORD_KEEP_MUTED_CHATS_ARCHIVED: u32 = 25;
 const CHAT_FOLDER_RECORD_KNOWN_FIELDS: std::ops::RangeInclusive<u32> = 1..=11;
 /// `ContactRecord.blocked`.
 const CONTACT_RECORD_BLOCKED: u32 = 9;
+/// `ContactRecord.whitelisted`.
+const CONTACT_RECORD_WHITELISTED: u32 = 10;
 /// `ContactRecord.archived`.
 const CONTACT_RECORD_ARCHIVED: u32 = 11;
 /// `ContactRecord.mutedUntilTimestamp`.
@@ -361,6 +363,22 @@ pub fn set_contact_blocked(record: &[u8], blocked: bool) -> Result<Vec<u8>, Edit
         STORAGE_RECORD_CONTACT,
         CONTACT_RECORD_BLOCKED,
         blocked,
+    )
+}
+
+/// Read `ContactRecord.whitelisted` out of an encoded `StorageRecord`.
+pub fn contact_whitelisted(record: &[u8]) -> Result<bool, EditError> {
+    record_bool_field(record, STORAGE_RECORD_CONTACT, CONTACT_RECORD_WHITELISTED)
+}
+
+/// Set `ContactRecord.whitelisted` on an encoded `StorageRecord`. See
+/// [`set_bool_field`] for the `false` convention.
+pub fn set_contact_whitelisted(record: &[u8], whitelisted: bool) -> Result<Vec<u8>, EditError> {
+    set_bool_field(
+        record,
+        STORAGE_RECORD_CONTACT,
+        CONTACT_RECORD_WHITELISTED,
+        whitelisted,
     )
 }
 
@@ -1188,6 +1206,24 @@ mod tests {
         match StorageRecord::decode(group.as_slice()).unwrap().record {
             Some(Record::GroupV2(group)) => assert!(group.archived),
             other => panic!("not a group: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whitelisted_lands_in_the_generated_records_field() {
+        use libsignal_service::prelude::ProtobufMessage;
+        use libsignal_service::proto::{storage_record::Record, ContactRecord, StorageRecord};
+
+        let record = StorageRecord {
+            record: Some(Record::Contact(ContactRecord::default())),
+        }
+        .encode_to_vec();
+        let edited = set_contact_whitelisted(&record, true).unwrap();
+
+        assert!(contact_whitelisted(&edited).unwrap());
+        match StorageRecord::decode(edited.as_slice()).unwrap().record {
+            Some(Record::Contact(contact)) => assert!(contact.whitelisted),
+            other => panic!("not a contact: {other:?}"),
         }
     }
 

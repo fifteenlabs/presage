@@ -3,6 +3,8 @@ use libsignal_service::{
     protocol::{CiphertextMessageType, DeviceId, ServiceId},
 };
 
+use crate::manager::ChatNotices;
+
 #[derive(Debug)]
 pub enum Received {
     /// when the receive loop is empty, happens when opening the websocket for the first time
@@ -43,6 +45,13 @@ pub enum Received {
     /// The opposite of [`Received::DecryptionError`]: the repair here is to
     /// resend to them, never to ask them to resend to us.
     PeerDecryptionError { sender: ServiceId },
+
+    /// Another of our devices blocked, unblocked, accepted or reported someone.
+    /// `at` is when they did it, which can be long ago if we were offline.
+    ChatNotices {
+        at: chrono::DateTime<chrono::Utc>,
+        notices: ChatNotices,
+    },
 
     /// Incoming decrypted message with metadata and content
     Content(Box<Content>),

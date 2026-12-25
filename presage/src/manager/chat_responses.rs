@@ -1,0 +1,549 @@
+//! Blocks, accepted requests and spam reports made on another of our devices.
+//!
+//! The storage service carries the same state, so what is applied here is not
+//! marked as owing it a write: it only takes effect sooner, and the next storage
+//! sync corrects it if it was wrong. It goes into the contact's stored record
+//! too: what a contact owes is where the two differ, so a mute still waiting to
+//! be published would otherwise take this along as if it were made here.
+
+use std::{collections::HashSet, time::Duration};
+
+use libsignal_service::{
+    content::{Content, ContentBody, Metadata},
+    prelude::Uuid,
+    proto::{
+        sync_message::{
+            message_request_response::Type as ResponseType, Blocked, Content as SyncContent,
+            MessageRequestResponse,
+        },
+        SyncMessage,
+    },
+    protocol::{Aci, ServiceId},
+    push_service::DEFAULT_DEVICE_ID,
+    zkgroup::{
+        groups::{GroupMasterKey, GroupSecretParams},
+        GroupMasterKeyBytes,
+    },
+};
+use tracing::{debug, warn};
+
+use super::group_updates::QueueProgress;
+use crate::{
+    model::{contacts::Contact, groups::Group},
+    storage_record::{set_contact_blocked, set_contact_whitelisted, StorageRecordEditError},
+    store::Store,
+};
+
+/// Something another of our devices did to a one-to-one chat, to show in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatNotice {
+    Blocked,
+    Unblocked,
+    /// A message request was accepted from someone who wasn't blocked.
+    Accepted,
+    ReportedSpam,
+}
+
+impl ChatNotice {
+    pub fn from_blocked(blocked: bool) -> Self {
+        if blocked {
+            Self::Blocked
+        } else {
+            Self::Unblocked
+        }
+    }
+}
+
+pub type ChatNotices = Vec<(Aci, ChatNotice)>;
+
+/// How long a message may have waited on the server and still change state.
+/// After that the storage service has it, and possibly something newer.
+const MAX_QUEUED: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Standing {
+    pub(super) blocked: bool,
+    pub(super) whitelisted: bool,
+}
+
+impl Standing {
+    /// Blocking takes the profile away, and unblocking gives it back.
+    fn from_blocked(blocked: bool) -> Self {
+        Self {
+            blocked,
+            whitelisted: !blocked,
+        }
+    }
+
+    /// A list turns profile sharing off for who it blocks, but doesn't turn it
+    /// on again for who it unblocks.
+    fn after_list(self, blocked: bool) -> Self {
+        Self {
+            blocked,
+            whitelisted: self.whitelisted && !blocked,
+        }
+    }
+
+    pub(super) fn of(contact: &Contact) -> Self {
+        Self {
+            blocked: contact.blocked,
+            whitelisted: contact.whitelisted,
+        }
+    }
+
+    fn of_group(group: &Group) -> Self {
+        Self {
+            blocked: group.blocked,
+            whitelisted: group.whitelisted,
+        }
+    }
+
+    fn in_record(self, record: &[u8]) -> Result<Vec<u8>, StorageRecordEditError> {
+        let record = set_contact_blocked(record, self.blocked)?;
+        set_contact_whitelisted(&record, self.whitelisted)
+    }
+
+    pub(super) fn apply_to(self, contact: &mut Contact) {
+        contact.blocked = self.blocked;
+        contact.whitelisted = self.whitelisted;
+    }
+}
+
+/// Apply a `MessageRequestResponse` or `Blocked` sync message. `None` when
+/// `content` is neither.
+pub(super) async fn apply_chat_response<S: Store>(
+    store: &mut S,
+    progress: &QueueProgress,
+    content: &Content,
+    own_aci: Aci,
+) -> Option<ChatNotices> {
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(sync),
+        ..
+    }) = &content.body
+    else {
+        return None;
+    };
+    let metadata = &content.metadata;
+    let result = match sync {
+        SyncContent::MessageRequestResponse(response) => {
+            apply_response(store, progress, response, own_aci, was_queued(metadata)).await
+        }
+        SyncContent::Blocked(list) => {
+            if !trusts_list(metadata) {
+                debug!("leaving a blocked list to the storage service");
+                return Some(Vec::new());
+            }
+            apply_list(store, progress, list, own_aci).await
+        }
+        _ => return None,
+    };
+    Some(result.unwrap_or_else(|error| {
+        warn!(%error, "could not apply a chat response; the storage service will carry it");
+        Vec::new()
+    }))
+}
+
+fn was_queued(metadata: &Metadata) -> bool {
+    metadata.server_delivery_age() > MAX_QUEUED
+}
+
+/// A list unblocks whatever it leaves out, and linked devices have sent
+/// incomplete ones, so only the primary's counts.
+fn trusts_list(metadata: &Metadata) -> bool {
+    metadata.sender_device == *DEFAULT_DEVICE_ID && !was_queued(metadata)
+}
+
+/// Same outcomes as `applyMessageRequestResponse` in Signal-Desktop, without
+/// deleting the chat.
+pub(super) fn respond(
+    now: Standing,
+    response: ResponseType,
+    queued: bool,
+) -> (Standing, Vec<ChatNotice>) {
+    let next = match response {
+        _ if queued => now,
+        ResponseType::Block | ResponseType::BlockAndDelete | ResponseType::BlockAndSpam => {
+            Standing::from_blocked(true)
+        }
+        ResponseType::Accept => Standing::from_blocked(false),
+        ResponseType::Delete => Standing {
+            whitelisted: false,
+            ..now
+        },
+        ResponseType::Spam | ResponseType::Unknown => now,
+    };
+
+    let mut notices = Vec::new();
+    if now.blocked != next.blocked {
+        notices.push(ChatNotice::from_blocked(next.blocked));
+    }
+    if response == ResponseType::Accept && !now.blocked && !now.whitelisted {
+        notices.push(ChatNotice::Accepted);
+    }
+    if matches!(response, ResponseType::Spam | ResponseType::BlockAndSpam) {
+        notices.push(ChatNotice::ReportedSpam);
+    }
+    (next, notices)
+}
+
+async fn apply_response<S: Store>(
+    store: &mut S,
+    progress: &QueueProgress,
+    response: &MessageRequestResponse,
+    own_aci: Aci,
+    queued: bool,
+) -> Result<ChatNotices, S::ContentsStoreError> {
+    if let Some(aci) = response.parse_thread_aci() {
+        if aci == own_aci {
+            return Ok(Vec::new());
+        }
+        let mut notices = Vec::new();
+        change_contact(store, aci, |now| {
+            let (next, shown) = respond(now, response.r#type(), queued);
+            notices = shown;
+            next
+        })
+        .await?;
+        return Ok(notices.into_iter().map(|notice| (aci, notice)).collect());
+    }
+
+    let Ok(group_id) = <[u8; 32]>::try_from(response.group_id()) else {
+        return Ok(Vec::new());
+    };
+    let Some(master_key) = store.group_by_group_id(&group_id).await? else {
+        return Ok(Vec::new());
+    };
+    change_group(store, progress, master_key, |now| {
+        respond(now, response.r#type(), queued).0
+    })
+    .await?;
+    Ok(Vec::new())
+}
+
+/// Reads the contact right before saving it, so little else can change it in
+/// between.
+async fn change_contact<S: Store>(
+    store: &mut S,
+    aci: Aci,
+    change: impl FnOnce(Standing) -> Standing,
+) -> Result<(), S::ContentsStoreError> {
+    let id = ServiceId::Aci(aci);
+    let mut contact = store
+        .contact_by_id(&id)
+        .await?
+        .unwrap_or_else(|| Contact::minimal(Uuid::from(aci)));
+    let now = Standing::of(&contact);
+    let next = change(now);
+    if next != now {
+        next.apply_to(&mut contact);
+        store.save_contact(&contact).await?;
+        if let Some(mut identity) = store.contact_storage_identity(&id).await? {
+            match next.in_record(&identity.record) {
+                Ok(record) => {
+                    identity.record = record;
+                    store.save_contact_storage_identity(&id, &identity).await?;
+                }
+                Err(error) => warn!(%error, "could not update a contact's stored record"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the group again once nothing else is moving it, so an older copy is
+/// never saved over a newer one. A change that does nothing doesn't wait for
+/// that: an edit can hold the receive loop up for as long as its requests take.
+async fn change_group<S: Store>(
+    store: &mut S,
+    progress: &QueueProgress,
+    master_key: GroupMasterKeyBytes,
+    change: impl Fn(Standing) -> Standing,
+) -> Result<(), S::ContentsStoreError> {
+    let stays = store.group(master_key).await?.is_none_or(|group| {
+        let now = Standing::of_group(&group);
+        change(now) == now
+    });
+    if stays {
+        return Ok(());
+    }
+    let _moving = progress.moving(&master_key).await;
+    let Some(mut group) = store.group(master_key).await? else {
+        return Ok(());
+    };
+    let now = Standing::of_group(&group);
+    let next = change(now);
+    if next != now {
+        group.blocked = next.blocked;
+        group.whitelisted = next.whitelisted;
+        store.save_group(master_key, group).await?;
+    }
+    Ok(())
+}
+
+async fn apply_list<S: Store>(
+    store: &mut S,
+    progress: &QueueProgress,
+    list: &Blocked,
+    own_aci: Aci,
+) -> Result<ChatNotices, S::ContentsStoreError> {
+    let Some(acis) = listed_acis(list) else {
+        warn!("ignoring a blocked list with a malformed ACI");
+        return Ok(Vec::new());
+    };
+    let contacts = store.contacts().await?.collect::<Result<Vec<_>, _>>()?;
+    let groups = store.groups().await?.collect::<Result<Vec<_>, _>>()?;
+
+    let mut notices = Vec::new();
+    for (uuid, blocked) in changed_contacts(contacts, acis, &list.numbers, own_aci) {
+        let aci = Aci::from(uuid);
+        match change_contact(store, aci, |now| now.after_list(blocked)).await {
+            Ok(()) => notices.push((aci, ChatNotice::from_blocked(blocked))),
+            Err(error) => warn!(%error, "could not apply a blocked list to a contact"),
+        }
+    }
+    for (master_key, group) in groups {
+        let blocked = list.group_ids.contains(&group_id(master_key));
+        if group.blocked != blocked {
+            let change = |now: Standing| now.after_list(blocked);
+            if let Err(error) = change_group(store, progress, master_key, change).await {
+                warn!(%error, "could not apply a blocked list to a group");
+            }
+        }
+    }
+    Ok(notices)
+}
+
+fn listed_acis(list: &Blocked) -> Option<HashSet<Uuid>> {
+    if list.acis_binary.is_empty() {
+        list.acis.iter().map(|aci| aci.parse().ok()).collect()
+    } else {
+        list.acis_binary
+            .iter()
+            .map(|aci| Uuid::from_slice(aci).ok())
+            .collect()
+    }
+}
+
+fn changed_contacts(
+    contacts: Vec<Contact>,
+    mut acis: HashSet<Uuid>,
+    numbers: &[String],
+    own_aci: Aci,
+) -> Vec<(Uuid, bool)> {
+    let own = Uuid::from(own_aci);
+    acis.remove(&own);
+    let mut changed = Vec::new();
+    for contact in contacts {
+        if contact.uuid == own {
+            continue;
+        }
+        let listed = acis.remove(&contact.uuid);
+        let blocked = listed
+            || contact
+                .phone_number
+                .as_ref()
+                .is_some_and(|number| numbers.contains(&number.to_string()));
+        if contact.blocked != blocked {
+            changed.push((contact.uuid, blocked));
+        }
+    }
+    changed.extend(acis.into_iter().map(|uuid| (uuid, true)));
+    changed
+}
+
+pub(super) fn group_id(master_key: GroupMasterKeyBytes) -> Vec<u8> {
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key))
+        .get_group_identifier()
+        .to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::{
+        prelude::ProtobufMessage,
+        proto::{storage_record::Record, ContactRecord, StorageRecord},
+    };
+
+    use chrono::TimeDelta;
+
+    use super::*;
+
+    const STRANGER: Standing = Standing {
+        blocked: false,
+        whitelisted: false,
+    };
+    const TRUSTED: Standing = Standing {
+        blocked: false,
+        whitelisted: true,
+    };
+    const BLOCKED: Standing = Standing {
+        blocked: true,
+        whitelisted: false,
+    };
+
+    fn contact(id: u128, blocked: bool) -> Contact {
+        Contact {
+            blocked,
+            whitelisted: !blocked,
+            ..Contact::minimal(Uuid::from_u128(id))
+        }
+    }
+
+    fn metadata(device: u32, waited: TimeDelta) -> Metadata {
+        let own = ServiceId::Aci(Uuid::from_u128(99).into());
+        let sent = chrono::DateTime::UNIX_EPOCH;
+        Metadata {
+            sender: own,
+            destination: own,
+            sender_device: device.try_into().unwrap(),
+            pni_verified: None,
+            client_timestamp: sent,
+            server_timestamp: sent,
+            server_delivered_timestamp: Some(sent + waited),
+            urgent: false,
+            needs_receipt: false,
+            unidentified_sender: false,
+            was_plaintext: false,
+            server_guid: None,
+            report_spam_token: None,
+        }
+    }
+
+    #[test]
+    fn a_response_changes_the_chat_and_says_so_once() {
+        use ChatNotice::*;
+        for (now, response, next, notices) in [
+            (TRUSTED, ResponseType::Block, BLOCKED, vec![Blocked]),
+            (BLOCKED, ResponseType::Block, BLOCKED, vec![]),
+            (
+                TRUSTED,
+                ResponseType::BlockAndDelete,
+                BLOCKED,
+                vec![Blocked],
+            ),
+            (
+                TRUSTED,
+                ResponseType::BlockAndSpam,
+                BLOCKED,
+                vec![Blocked, ReportedSpam],
+            ),
+            (
+                BLOCKED,
+                ResponseType::BlockAndSpam,
+                BLOCKED,
+                vec![ReportedSpam],
+            ),
+            (TRUSTED, ResponseType::Spam, TRUSTED, vec![ReportedSpam]),
+            (TRUSTED, ResponseType::Delete, STRANGER, vec![]),
+            (TRUSTED, ResponseType::Unknown, TRUSTED, vec![]),
+        ] {
+            assert_eq!(
+                respond(now, response, false),
+                (next, notices),
+                "{now:?} {response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepting_is_an_unblock_only_for_someone_blocked() {
+        let accept = |now| respond(now, ResponseType::Accept, false);
+        assert_eq!(accept(BLOCKED), (TRUSTED, vec![ChatNotice::Unblocked]));
+        assert_eq!(accept(STRANGER), (TRUSTED, vec![ChatNotice::Accepted]));
+        assert_eq!(accept(TRUSTED), (TRUSTED, vec![]));
+    }
+
+    #[test]
+    fn a_response_that_waited_on_the_server_changes_no_state() {
+        let late = |now, response| respond(now, response, true);
+        assert_eq!(late(TRUSTED, ResponseType::Block), (TRUSTED, vec![]));
+        assert_eq!(late(BLOCKED, ResponseType::Accept), (BLOCKED, vec![]));
+        assert_eq!(
+            late(TRUSTED, ResponseType::BlockAndSpam),
+            (TRUSTED, vec![ChatNotice::ReportedSpam])
+        );
+    }
+
+    #[test]
+    fn only_a_fresh_list_from_the_primary_counts() {
+        assert!(trusts_list(&metadata(1, TimeDelta::seconds(2))));
+        assert!(!trusts_list(&metadata(2, TimeDelta::seconds(2))));
+        assert!(!trusts_list(&metadata(1, TimeDelta::hours(2))));
+    }
+
+    #[test]
+    fn a_list_changes_only_who_it_disagrees_about() {
+        let with_number = Contact {
+            phone_number: Some("+14155550123".parse().unwrap()),
+            ..contact(4, false)
+        };
+        let mut changed = changed_contacts(
+            vec![
+                contact(1, false),
+                contact(2, true),
+                contact(3, true),
+                with_number,
+                contact(5, false),
+                contact(99, false),
+            ],
+            [1, 3, 6, 99].map(Uuid::from_u128).into(),
+            &["+14155550123".to_owned()],
+            Uuid::from_u128(99).into(),
+        );
+        changed.sort();
+        assert_eq!(
+            changed,
+            [(1, true), (2, false), (4, true), (6, true)]
+                .map(|(id, blocked)| (Uuid::from_u128(id), blocked))
+        );
+    }
+
+    #[test]
+    fn a_stored_record_takes_the_change_and_keeps_the_rest() {
+        let record = StorageRecord {
+            record: Some(Record::Contact(ContactRecord {
+                whitelisted: true,
+                muted_until_timestamp: 7,
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        let edited = BLOCKED.in_record(&record).unwrap();
+        let Some(Record::Contact(contact)) =
+            StorageRecord::decode(edited.as_slice()).unwrap().record
+        else {
+            panic!("not a contact");
+        };
+        assert!(contact.blocked && !contact.whitelisted);
+        assert_eq!(contact.muted_until_timestamp, 7);
+    }
+
+    #[test]
+    fn a_list_never_turns_profile_sharing_on() {
+        assert_eq!(TRUSTED.after_list(true), BLOCKED);
+        assert_eq!(BLOCKED.after_list(false), STRANGER);
+        assert_eq!(TRUSTED.after_list(false), TRUSTED);
+    }
+
+    #[test]
+    fn acis_are_read_in_either_form_and_never_partly() {
+        let uuid = Uuid::from_u128(1);
+        let text = Blocked {
+            acis: vec![uuid.to_string()],
+            ..Default::default()
+        };
+        let binary = Blocked {
+            acis_binary: vec![uuid.as_bytes().to_vec()],
+            ..Default::default()
+        };
+        assert_eq!(listed_acis(&text), Some([uuid].into()));
+        assert_eq!(listed_acis(&binary), Some([uuid].into()));
+
+        let malformed = Blocked {
+            acis_binary: vec![uuid.as_bytes().to_vec(), vec![1]],
+            ..Default::default()
+        };
+        assert_eq!(listed_acis(&malformed), None);
+    }
+}
