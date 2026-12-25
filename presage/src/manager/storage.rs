@@ -57,6 +57,9 @@ use super::Registered;
 /// Signal Desktop uses 2500; the server's hard limit is ~5120.
 const STORAGE_SERVICE_BATCH_SIZE: usize = 2500;
 
+/// How long a best-effort sync message may hold up what it follows.
+const BEST_EFFORT_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a chat-folder tombstone stays in the manifest before this device
 /// drops it. Signal-Desktop uses `max(messageQueueTime, 30 days)`; presage has
 /// no remote config, so the floor is the value.
@@ -109,16 +112,24 @@ impl<S: Store> Manager<S, Registered> {
         message: impl Into<SyncMessage>,
         kind: impl std::fmt::Debug,
     ) {
-        let mut sender = match self.new_message_sender().await {
-            Ok(sender) => sender,
-            Err(e) => {
-                warn!(%e, ?kind, "building the sync sender to notify other devices failed");
-                return;
+        let send = async {
+            let mut sender = match self.new_message_sender().await {
+                Ok(sender) => sender,
+                Err(e) => {
+                    warn!(%e, ?kind, "building the sync sender to notify other devices failed");
+                    return;
+                }
+            };
+
+            if let Err(e) = sender.send_sync_message(message).await {
+                warn!(%e, ?kind, "notifying other devices failed");
             }
         };
-
-        if let Err(e) = sender.send_sync_message(message).await {
-            warn!(%e, ?kind, "notifying other devices failed");
+        if tokio::time::timeout(BEST_EFFORT_SYNC_TIMEOUT, send)
+            .await
+            .is_err()
+        {
+            warn!(?kind, "notifying other devices took too long");
         }
     }
 
@@ -650,6 +661,9 @@ impl<S: Store> Manager<S, Registered> {
             count = pending.len(),
             "storage manifest: publishing pending contact records"
         );
+        // Each row is compared with its record as a whole, so one read before
+        // catching up would publish what another device has since changed.
+        self.sync_storage_service().await?;
 
         for service_id in pending {
             if let Err(e) = self.push_contact_record(&service_id).await {
@@ -1262,6 +1276,16 @@ impl PendingPublish {
         archived: true,
     };
 
+    /// What `local` may owe when there is no record to compare it with. Every
+    /// new contact starts without profile sharing, so that alone is nobody's
+    /// choice: it counts only once sharing is on, or off because of a block.
+    fn without_record(local: &Contact) -> Self {
+        Self {
+            whitelisted: local.whitelisted || local.blocked,
+            ..Self::ALL
+        }
+    }
+
     /// The publishable fields on which `local` disagrees with the published
     /// record bytes.
     fn diff(record: &[u8], local: &Contact) -> Result<Self, StorageRecordEditError> {
@@ -1602,7 +1626,7 @@ pub(super) async fn group_pending_publish_intent<S: Store>(
 /// the guard in here means no caller can forget it. Call this *before* the
 /// fresh identity from an in-flight sync overwrites the stored bytes. No
 /// record to diff against — never published, unreadable, or malformed — means
-/// everything local is intent.
+/// [`PendingPublish::without_record`].
 pub(super) async fn pending_publish_intent<S: Store>(
     store: &S,
     service_id: &ServiceId,
@@ -1613,10 +1637,9 @@ pub(super) async fn pending_publish_intent<S: Store>(
         return PendingPublish::default();
     }
     match store.contact_storage_identity(service_id).await {
-        Ok(Some(identity)) => {
-            PendingPublish::diff(&identity.record, local).unwrap_or(PendingPublish::ALL)
-        }
-        _ => PendingPublish::ALL,
+        Ok(Some(identity)) => PendingPublish::diff(&identity.record, local)
+            .unwrap_or_else(|_| PendingPublish::without_record(local)),
+        _ => PendingPublish::without_record(local),
     }
 }
 
@@ -2472,6 +2495,19 @@ mod tests {
 
         assert!(incoming.blocked, "the pending block was reverted");
         assert!(preserved.contains(&"blocked"));
+    }
+
+    #[test]
+    fn profile_sharing_nobody_chose_is_not_published() {
+        let owes = |blocked, whitelisted| {
+            let mut local = stored_contact();
+            local.blocked = blocked;
+            local.whitelisted = whitelisted;
+            PendingPublish::without_record(&local).whitelisted
+        };
+        assert!(!owes(false, false), "a new contact that was only muted");
+        assert!(owes(true, false));
+        assert!(owes(false, true));
     }
 
     #[test]
