@@ -25,6 +25,7 @@ use libsignal_service::{
 };
 use tracing::{debug, warn};
 
+use super::group_updates::QueueProgress;
 use crate::{model::contacts::Contact, store::Store};
 
 /// Something another of our devices did to a one-to-one chat, to show in it.
@@ -85,6 +86,7 @@ impl Standing {
 /// `content` is neither.
 pub(super) async fn apply_chat_response<S: Store>(
     store: &mut S,
+    progress: &QueueProgress,
     content: &Content,
     own_aci: Aci,
 ) -> Option<ChatNotices> {
@@ -98,14 +100,14 @@ pub(super) async fn apply_chat_response<S: Store>(
     let metadata = &content.metadata;
     let result = match sync {
         SyncContent::MessageRequestResponse(response) => {
-            apply_response(store, response, own_aci, was_queued(metadata)).await
+            apply_response(store, progress, response, own_aci, was_queued(metadata)).await
         }
         SyncContent::Blocked(list) => {
             if !trusts_list(metadata) {
                 debug!("leaving a blocked list to the storage service");
                 return Some(Vec::new());
             }
-            apply_list(store, list, own_aci).await
+            apply_list(store, progress, list, own_aci).await
         }
         _ => return None,
     };
@@ -160,6 +162,7 @@ pub(super) fn respond(
 
 async fn apply_response<S: Store>(
     store: &mut S,
+    progress: &QueueProgress,
     response: &MessageRequestResponse,
     own_aci: Aci,
     queued: bool,
@@ -187,24 +190,41 @@ async fn apply_response<S: Store>(
     let Some(master_key) = store.group_by_group_id(&group_id).await? else {
         return Ok(Vec::new());
     };
+    change_group(store, progress, master_key, |now| {
+        respond(now, response.r#type(), queued).0
+    })
+    .await?;
+    Ok(Vec::new())
+}
+
+/// Reads the group only once nothing else is moving it, so an older copy is
+/// never saved over a newer one.
+async fn change_group<S: Store>(
+    store: &mut S,
+    progress: &QueueProgress,
+    master_key: GroupMasterKeyBytes,
+    change: impl FnOnce(Standing) -> Standing,
+) -> Result<(), S::ContentsStoreError> {
+    let _moving = progress.moving(&master_key).await;
     let Some(mut group) = store.group(master_key).await? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let now = Standing {
         blocked: group.blocked,
         whitelisted: group.whitelisted,
     };
-    let (next, _) = respond(now, response.r#type(), queued);
+    let next = change(now);
     if next != now {
         group.blocked = next.blocked;
         group.whitelisted = next.whitelisted;
         store.save_group(master_key, group).await?;
     }
-    Ok(Vec::new())
+    Ok(())
 }
 
 async fn apply_list<S: Store>(
     store: &mut S,
+    progress: &QueueProgress,
     list: &Blocked,
     own_aci: Aci,
 ) -> Result<ChatNotices, S::ContentsStoreError> {
@@ -223,12 +243,17 @@ async fn apply_list<S: Store>(
             ChatNotice::from_blocked(contact.blocked),
         ));
     }
-    for (master_key, mut group) in groups {
+    for (master_key, group) in groups {
         let blocked = list.group_ids.contains(&group_id(master_key));
         if group.blocked != blocked {
-            group.blocked = blocked;
-            group.whitelisted = !blocked;
-            store.save_group(master_key, group).await?;
+            change_group(store, progress, master_key, |now| {
+                if now.blocked == blocked {
+                    now
+                } else {
+                    Standing::from_blocked(blocked)
+                }
+            })
+            .await?;
         }
     }
     Ok(notices)

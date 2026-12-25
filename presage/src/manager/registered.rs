@@ -1594,6 +1594,7 @@ impl<S: Store> Manager<S, Registered> {
 
                                     if let Some(notices) = apply_chat_response(
                                         &mut state.store,
+                                        &state.queue_progress,
                                         &content,
                                         state.service_ids.aci(),
                                     )
