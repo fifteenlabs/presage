@@ -1277,7 +1277,7 @@ fn wrap_dm_with_reactions(
 /// Envelopes a `DataMessage` the way it would have arrived: as a sync `Sent`
 /// transcript when we sent it, or as a direct message from `sender` when
 /// someone else did.
-fn dm_content(
+pub(crate) fn dm_content(
     dm: DataMessage,
     sender: ServiceId,
     thread: &Thread,

@@ -10,7 +10,7 @@ pub mod identity;
 pub mod messages;
 pub mod profile;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ServiceIdType {
     /// Account Identity (ACI)
     ///

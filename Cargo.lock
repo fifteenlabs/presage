@@ -2913,7 +2913,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/fifteenlabs/libsignal-service-rs?rev=3bfd219c529786a60fc3dc90e9e72a2042479e52#3bfd219c529786a60fc3dc90e9e72a2042479e52"
+source = "git+https://github.com/fifteenlabs/libsignal-service-rs?rev=0e95a75271cf835704987f4896e4138f14273f98#0e95a75271cf835704987f4896e4138f14273f98"
 dependencies = [
  "aes 0.9.1",
  "aes-gcm",

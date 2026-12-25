@@ -109,7 +109,7 @@ pub fn plan_group_update(
 /// after two edits. Every field is named so a new one fails to compile here
 /// rather than being dropped. `source_user_id` and `group_id` are stamped
 /// by `encrypt_group_change`, and `version` stays at its default.
-fn merge_actions(into: &mut Actions, from: Actions) {
+pub(crate) fn merge_actions(into: &mut Actions, from: Actions) {
     let Actions {
         source_user_id: _,
         group_id: _,
@@ -286,14 +286,7 @@ fn plan(update: &Update, ops: &GroupOperations, our_aci: Aci) -> (Option<Aci>, O
             let joiner = aci_bytes(&u.new_member_aci);
             actions(
                 joiner,
-                joiner.and_then(|joiner| {
-                    Some(Actions {
-                        promote_members_pending_profile_key: vec![ops
-                            .build_promote_pending_member_action(joiner, placeholder_profile_key())
-                            .ok()?],
-                        ..Default::default()
-                    })
-                }),
+                joiner.and_then(|joiner| promote_pending_member(ops, joiner)),
             )
         }
         Update::GroupInvitationDeclinedUpdate(u) => match aci(&u.invitee_aci) {
@@ -340,29 +333,14 @@ fn plan(update: &Update, ops: &GroupOperations, our_aci: Aci) -> (Option<Aci>, O
             let requester = aci_bytes(&u.requestor_aci);
             actions(
                 requester,
-                requester.and_then(|requester| {
-                    Some(Actions {
-                        add_members_pending_admin_approval: vec![ops
-                            .build_add_requesting_member_action(
-                                requester,
-                                placeholder_profile_key(),
-                            )
-                            .ok()?],
-                        ..Default::default()
-                    })
-                }),
+                requester.and_then(|requester| add_requesting_member(ops, requester)),
             )
         }
         Update::GroupJoinRequestApprovalUpdate(u) => actions(
             aci(&u.updater_aci),
             aci_bytes(&u.requestor_aci).and_then(|requester| {
                 if u.was_approved {
-                    Some(Actions {
-                        promote_members_pending_admin_approval: vec![ops
-                            .build_promote_requesting_member_action(requester, Role::Default)
-                            .ok()?],
-                        ..Default::default()
-                    })
+                    promote_requesting_member(ops, requester)
                 } else {
                     remove_requesting_member(ops, requester)
                 }
@@ -434,7 +412,11 @@ fn placeholder_profile_key() -> ProfileKey {
     ProfileKey::generate(rand::random())
 }
 
-fn add_member(ops: &GroupOperations, aci: Aci, join_from_invite_link: bool) -> Option<Actions> {
+pub(crate) fn add_member(
+    ops: &GroupOperations,
+    aci: Aci,
+    join_from_invite_link: bool,
+) -> Option<Actions> {
     let added = ops
         .build_add_member_action(aci, placeholder_profile_key(), Role::Default)
         .ok()?;
@@ -449,14 +431,18 @@ fn add_member(ops: &GroupOperations, aci: Aci, join_from_invite_link: bool) -> O
     })
 }
 
-fn remove_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
+pub(crate) fn remove_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
     Some(Actions {
         delete_members: vec![ops.build_remove_member_action(aci).ok()?],
         ..Default::default()
     })
 }
 
-fn add_pending_member(ops: &GroupOperations, invitee: ServiceId, inviter: Aci) -> Option<Actions> {
+pub(crate) fn add_pending_member(
+    ops: &GroupOperations,
+    invitee: ServiceId,
+    inviter: Aci,
+) -> Option<Actions> {
     Some(Actions {
         add_members_pending_profile_key: vec![ops
             .build_add_pending_member_action(invitee, inviter, Role::Default)
@@ -465,7 +451,7 @@ fn add_pending_member(ops: &GroupOperations, invitee: ServiceId, inviter: Aci) -
     })
 }
 
-fn remove_pending_member(ops: &GroupOperations, invitee: ServiceId) -> Option<Actions> {
+pub(crate) fn remove_pending_member(ops: &GroupOperations, invitee: ServiceId) -> Option<Actions> {
     Some(Actions {
         delete_members_pending_profile_key: vec![ops
             .build_remove_pending_member_action(invitee)
@@ -474,7 +460,34 @@ fn remove_pending_member(ops: &GroupOperations, invitee: ServiceId) -> Option<Ac
     })
 }
 
-fn remove_requesting_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
+pub(crate) fn promote_pending_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
+    Some(Actions {
+        promote_members_pending_profile_key: vec![ops
+            .build_promote_pending_member_action(aci, placeholder_profile_key())
+            .ok()?],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn add_requesting_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
+    Some(Actions {
+        add_members_pending_admin_approval: vec![ops
+            .build_add_requesting_member_action(aci, placeholder_profile_key())
+            .ok()?],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn promote_requesting_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
+    Some(Actions {
+        promote_members_pending_admin_approval: vec![ops
+            .build_promote_requesting_member_action(aci, Role::Default)
+            .ok()?],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn remove_requesting_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> {
     Some(Actions {
         delete_members_pending_admin_approval: vec![ops
             .build_remove_requesting_member_action(aci)
@@ -483,7 +496,7 @@ fn remove_requesting_member(ops: &GroupOperations, aci: Aci) -> Option<Actions> 
     })
 }
 
-fn invite_link_access(ops: &GroupOperations, access: AccessRequired) -> Actions {
+pub(crate) fn invite_link_access(ops: &GroupOperations, access: AccessRequired) -> Actions {
     Actions {
         modify_add_from_invite_link_access: Some(
             ops.build_modify_invite_link_access_action(access),

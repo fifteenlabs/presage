@@ -3,6 +3,8 @@
 mod account_settings;
 mod chat_folders;
 mod confirmation;
+mod group_comparison;
+mod group_updates;
 mod linking;
 mod registered;
 mod registration;
