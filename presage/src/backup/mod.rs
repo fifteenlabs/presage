@@ -1,5 +1,5 @@
 pub mod convert;
-mod group_change;
+pub(crate) mod group_change;
 
 use std::io;
 use std::path::Path;

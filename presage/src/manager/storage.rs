@@ -34,6 +34,7 @@ use rand::{rngs::StdRng, RngCore, SeedableRng};
 use tracing::{debug, info, warn};
 
 use super::chat_folders::stage_chat_folder;
+use super::group_updates::QueueProgress;
 use crate::model::account::AccountChatState;
 use crate::model::chat_folders::{ChatFolder, ChatFolderType};
 use crate::model::contacts::Contact;
@@ -1137,7 +1138,8 @@ impl<S: Store> Manager<S, Registered> {
             .ok_or_else(|| Error::MissingKeyError("master_key".into()))?;
         let storage_key = StorageServiceKey::from_master_key(&master_key);
         let push_service = self.identified_push_service();
-        sync_storage_service(&mut self.store, &push_service, storage_key).await?;
+        let progress = self.state.queue_progress.clone();
+        sync_storage_service(&mut self.store, &progress, &push_service, storage_key).await?;
         // The sync itself worked. A record we can't read the key from must not
         // turn it into a failure, or every storage write that catches up
         // through here would fail with it.
@@ -1540,6 +1542,7 @@ async fn merge_account_record<S: Store>(
 /// be the archive the user just made, whose unpin this sync has not seen yet.
 async fn unarchive_pinned<S: Store>(
     store: &mut S,
+    progress: &QueueProgress,
     state: &AccountChatState,
     contact_pending: &std::collections::HashSet<ServiceId>,
     group_pending: &std::collections::HashSet<GroupMasterKeyBytes>,
@@ -1564,6 +1567,7 @@ async fn unarchive_pinned<S: Store>(
                 if group_pending.contains(&master_key) {
                     continue;
                 }
+                let _moving = progress.moving(&master_key).await;
                 let Ok(Some(mut group)) = store.group(master_key).await else {
                     continue;
                 };
@@ -1624,6 +1628,7 @@ pub(super) async fn pending_publish_intent<S: Store>(
 
 async fn sync_storage_service<S: Store>(
     store: &mut S,
+    progress: &QueueProgress,
     push_service: &PushService,
     storage_key: StorageServiceKey,
 ) -> Result<(), Error<S::Error>> {
@@ -1881,6 +1886,8 @@ async fn sync_storage_service<S: Store>(
                             continue;
                         }
                     };
+                    // Until it is stored: a group change applied in between would be lost.
+                    let _moving = progress.moving(&master_key).await;
                     let group = match store.group(master_key).await {
                         Ok(Some(mut existing)) => {
                             // Derived from the identity we are about to replace, so
@@ -2025,7 +2032,8 @@ async fn sync_storage_service<S: Store>(
                     if let Err(e) = store.save_account_storage_identity(&identity).await {
                         warn!(%e, "storage sync: failed to save account storage identity");
                     }
-                    unarchive_pinned(store, &merged, &contact_pending, &group_pending).await;
+                    unarchive_pinned(store, progress, &merged, &contact_pending, &group_pending)
+                        .await;
                 }
                 Some(other) => {
                     debug!(?other, "storage sync: skipping unmodelled record");

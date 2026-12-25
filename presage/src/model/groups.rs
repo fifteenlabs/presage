@@ -1,13 +1,15 @@
+use base64::Engine;
 use libsignal_service::{
-    groups_v2::{AccessRequired, Role},
+    groups_v2::{AccessRequired, GroupChange, GroupChanges, Role},
     prelude::{ProfileKey, Timer, Uuid},
     protocol::{Aci, Pni, ServiceId},
     zkgroup::GroupMasterKeyBytes,
+    ServiceIdExt,
 };
 use serde::{Deserialize, Serialize};
 
 use super::ServiceIdType;
-use libsignal_service::utils::serde_aci;
+use libsignal_service::utils::{serde_aci, BASE64_RELAXED};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessControl {
@@ -109,7 +111,7 @@ impl GroupMembersUpdate {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Group {
     pub title: Option<String>,
     pub avatar: Option<String>,
@@ -157,7 +159,7 @@ pub struct Member {
     pub label_emoji: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PendingMember {
     // for backwards compatibility
     pub uuid: Uuid,
@@ -203,6 +205,10 @@ impl Group {
         self.pending_members
             .iter()
             .any(|p| p.service_id() == service_id)
+    }
+
+    pub(crate) fn is_requesting(&self, aci: Aci) -> bool {
+        self.requesting_members.iter().any(|r| r.aci == aci)
     }
 
     /// Whether this account is still in the group, as a member or an invitee.
@@ -281,16 +287,152 @@ impl Group {
     pub fn from_server(server: libsignal_service::groups_v2::Group, local: Option<&Group>) -> Self {
         let mut group: Group = server.into();
         if let Some(local) = local {
-            group.blocked = local.blocked;
-            group.whitelisted = local.whitelisted;
-            group.archived = local.archived;
-            group.marked_unread = local.marked_unread;
-            group.muted_until_timestamp = local.muted_until_timestamp;
-            group.dont_notify_for_mentions_if_muted = local.dont_notify_for_mentions_if_muted;
-            group.hide_story = local.hide_story;
-            group.story_send_mode = local.story_send_mode;
+            group.keep_device_settings(local);
         }
         group
+    }
+
+    /// Takes over what only this device knows from the copy this one replaces.
+    pub(crate) fn keep_device_settings(&mut self, local: &Group) {
+        self.blocked = local.blocked;
+        self.whitelisted = local.whitelisted;
+        self.archived = local.archived;
+        self.marked_unread = local.marked_unread;
+        self.muted_until_timestamp = local.muted_until_timestamp;
+        self.dont_notify_for_mentions_if_muted = local.dont_notify_for_mentions_if_muted;
+        self.hide_story = local.hide_story;
+        self.story_send_mode = local.story_send_mode;
+    }
+
+    /// The group after the change that follows this copy's revision, as
+    /// Signal-Desktop's `applyGroupChange` works it out.
+    ///
+    /// `None` when the change doesn't fit this copy — it promotes or edits someone
+    /// who isn't here — which means that the copy is wrong and the server has to be
+    /// asked. Adding who is already in, or removing who is already out, changes
+    /// nothing. Bans aren't stored, and neither is a group having been ended.
+    pub(crate) fn changed_by(&self, changes: &GroupChanges) -> Option<Group> {
+        let mut group = self.clone();
+        group.revision = changes.version;
+        for change in &changes.changes {
+            group.apply(change)?;
+        }
+        Some(group)
+    }
+
+    fn apply(&mut self, change: &GroupChange) -> Option<()> {
+        match change {
+            GroupChange::NewMember(member) => self.join(Member {
+                joined_at_revision: self.revision,
+                ..member.clone().into()
+            }),
+            GroupChange::DeleteMember(aci) => self.members.retain(|m| m.aci != *aci),
+            GroupChange::ModifyMemberRole { aci, role } => self.member_mut(*aci)?.role = *role,
+            GroupChange::ModifyMemberProfileKey { aci, profile_key } => {
+                self.member_mut(*aci)?.profile_key = Some(*profile_key)
+            }
+            GroupChange::MemberLabel {
+                user_id,
+                label_emoji,
+                label_string,
+            } => {
+                let member = self.member_mut(user_id.aci()?)?;
+                member.label = label_string.clone();
+                member.label_emoji = label_emoji.clone();
+            }
+            GroupChange::NewPendingMember(pending) => {
+                let known = self.is_pending(pending.address)
+                    || pending.address.aci().is_some_and(|aci| self.is_member(aci));
+                if !known {
+                    self.pending_members.push(pending.clone().into());
+                }
+            }
+            GroupChange::DeletePendingMember(id) => {
+                self.take_pending(*id);
+            }
+            GroupChange::PromotePendingMember {
+                address,
+                profile_key,
+            } => {
+                let role = self.take_pending(*address)?.role;
+                self.join_as(address.aci()?, role, Some(*profile_key));
+            }
+            GroupChange::PromotePendingPniAciMemberProfileKey(promoted) => {
+                let role = self.take_pending(promoted.pni.into())?.role;
+                self.join_as(promoted.aci, role, Some(promoted.profile_key));
+            }
+            GroupChange::NewRequestingMember(requesting) => {
+                let known = self.is_member(requesting.aci)
+                    || self.is_pending(requesting.aci.into())
+                    || self.is_requesting(requesting.aci);
+                if !known {
+                    self.requesting_members.push(requesting.clone().into());
+                }
+            }
+            GroupChange::DeleteRequestingMember(aci) => {
+                self.requesting_members.retain(|r| r.aci != *aci)
+            }
+            GroupChange::PromoteRequestingMember { aci, role } => {
+                let requesting = self.requesting_members.iter().find(|r| r.aci == *aci)?;
+                self.join_as(*aci, *role, requesting.profile_key);
+            }
+            GroupChange::Title(title) => self.title = Some(title.clone()),
+            GroupChange::Avatar(url) => {
+                self.avatar = Some(url.clone()).filter(|url| !url.is_empty())
+            }
+            GroupChange::Timer(timer) => self.disappearing_messages_timer = timer.clone(),
+            GroupChange::Description(description) => self.description = description.clone(),
+            GroupChange::AnnouncementOnly(only) => self.announcements_only = *only,
+            GroupChange::AttributeAccess(access) => {
+                self.access_control.as_mut()?.attributes = *access
+            }
+            GroupChange::MemberAccess(access) => self.access_control.as_mut()?.members = *access,
+            GroupChange::InviteLinkAccess(access) => {
+                self.access_control.as_mut()?.add_from_invite_link = *access
+            }
+            GroupChange::MemberLabelAccess(access) => {
+                self.access_control.as_mut()?.member_label = *access
+            }
+            GroupChange::InviteLinkPassword(password) => {
+                self.invite_link_password = BASE64_RELAXED.decode(password).ok()?
+            }
+            GroupChange::AddBannedMember(_)
+            | GroupChange::DeleteBannedMember(_)
+            | GroupChange::TerminateGroup => {}
+        }
+        Some(())
+    }
+
+    fn member_mut(&mut self, aci: Aci) -> Option<&mut Member> {
+        self.members.iter_mut().find(|m| m.aci == aci)
+    }
+
+    fn take_pending(&mut self, id: ServiceId) -> Option<PendingMember> {
+        let index = self
+            .pending_members
+            .iter()
+            .position(|p| p.service_id() == id)?;
+        Some(self.pending_members.remove(index))
+    }
+
+    fn join_as(&mut self, aci: Aci, role: Role, profile_key: Option<ProfileKey>) {
+        self.join(Member {
+            aci,
+            role,
+            profile_key,
+            joined_at_revision: self.revision,
+            label: None,
+            label_emoji: None,
+        });
+    }
+
+    /// A member is neither invited nor asking to join.
+    fn join(&mut self, member: Member) {
+        self.take_pending(member.aci.into());
+        self.requesting_members.retain(|r| r.aci != member.aci);
+        if !self.is_member(member.aci) {
+            self.members.push(member);
+        }
     }
 
     /// Build a `GroupV2Record` for a group the account has no storage-service
@@ -407,10 +549,10 @@ impl From<libsignal_service::groups_v2::AccessControl> for AccessControl {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn server_group(version: u32) -> libsignal_service::groups_v2::Group {
+    pub(crate) fn server_group(version: u32) -> libsignal_service::groups_v2::Group {
         libsignal_service::groups_v2::Group {
             title: "Renamed".into(),
             avatar: String::new(),
@@ -602,5 +744,193 @@ mod tests {
 
         assert_eq!(member.profile_key.map(|k| k.get_bytes()), Some([7; 32]));
         assert_eq!(request.profile_key.map(|k| k.get_bytes()), Some([7; 32]));
+    }
+
+    mod changes {
+        use libsignal_service::groups_v2 as server;
+
+        use super::*;
+
+        fn aci(n: u128) -> Aci {
+            Aci::from(Uuid::from_u128(n))
+        }
+
+        fn key(n: u8) -> ProfileKey {
+            ProfileKey::create([n; 32])
+        }
+
+        fn joining(n: u128) -> server::Member {
+            server::Member {
+                aci: aci(n),
+                role: Role::Default,
+                profile_key: key(1),
+                joined_at_version: 0,
+                label: None,
+                label_emoji: None,
+            }
+        }
+
+        fn invited(id: impl Into<ServiceId>) -> server::PendingMember {
+            server::PendingMember {
+                address: id.into(),
+                role: Role::Administrator,
+                added_by_aci: aci(1),
+                timestamp: 5,
+            }
+        }
+
+        fn asking(n: u128) -> server::RequestingMember {
+            server::RequestingMember {
+                aci: aci(n),
+                profile_key: key(2),
+                timestamp: 5,
+            }
+        }
+
+        fn group() -> Group {
+            Group {
+                muted_until_timestamp: 99,
+                members: vec![joining(1).into()],
+                access_control: Some(AccessControl {
+                    attributes: AccessRequired::Member,
+                    members: AccessRequired::Member,
+                    add_from_invite_link: AccessRequired::Unsatisfiable,
+                    member_label: AccessRequired::Member,
+                }),
+                revision: 3,
+                ..Default::default()
+            }
+        }
+
+        fn after(group: &Group, changes: Vec<GroupChange>) -> Option<Group> {
+            group.changed_by(&GroupChanges {
+                group_id: [0; 32],
+                editor: aci(1),
+                version: 4,
+                changes,
+                change_epoch: 0,
+            })
+        }
+
+        #[test]
+        fn members_come_and_go() {
+            let joined = after(&group(), vec![GroupChange::NewMember(joining(2))]).unwrap();
+            assert!(joined.is_member(aci(2)));
+            assert_eq!(joined.revision, 4);
+            assert_eq!(joined.members[1].joined_at_revision, 4);
+            assert_eq!(joined.muted_until_timestamp, 99);
+
+            let left = after(&joined, vec![GroupChange::DeleteMember(aci(2))]).unwrap();
+            assert!(!left.is_member(aci(2)));
+            assert!(left.is_member(aci(1)));
+        }
+
+        #[test]
+        fn an_invitation_or_a_request_becomes_a_membership() {
+            let pni = Pni::from(Uuid::from_u128(30));
+            let waiting = after(
+                &group(),
+                vec![
+                    GroupChange::NewPendingMember(invited(aci(2))),
+                    GroupChange::NewPendingMember(invited(pni)),
+                    GroupChange::NewRequestingMember(asking(4)),
+                ],
+            )
+            .unwrap();
+            assert_eq!(waiting.members.len(), 1);
+
+            let joined = after(
+                &waiting,
+                vec![
+                    GroupChange::PromotePendingMember {
+                        address: aci(2).into(),
+                        profile_key: key(7),
+                    },
+                    GroupChange::PromoteRequestingMember {
+                        aci: aci(4),
+                        role: Role::Default,
+                    },
+                ],
+            )
+            .unwrap();
+            assert!(
+                joined.is_admin(aci(2)),
+                "keeps the role they were invited with"
+            );
+            assert!(joined.is_member(aci(4)) && !joined.is_admin(aci(4)));
+            assert_eq!(joined.members[2].profile_key, Some(key(2)));
+            assert!(joined.requesting_members.is_empty());
+            assert_eq!(
+                joined.pending_members.len(),
+                1,
+                "the other invitation stays"
+            );
+        }
+
+        #[test]
+        fn adding_someone_directly_settles_their_invitation_and_request() {
+            let waiting = Group {
+                pending_members: vec![invited(aci(2)).into()],
+                requesting_members: vec![asking(2).into()],
+                ..group()
+            };
+            let joined = after(&waiting, vec![GroupChange::NewMember(joining(2))]).unwrap();
+            assert!(joined.is_member(aci(2)));
+            assert!(joined.pending_members.is_empty() && joined.requesting_members.is_empty());
+        }
+
+        #[test]
+        fn settings_change() {
+            let changed = after(
+                &group(),
+                vec![
+                    GroupChange::Title("New".into()),
+                    GroupChange::Avatar(String::new()),
+                    GroupChange::Timer(Some(Timer { duration: 60 })),
+                    GroupChange::Description(Some("About".into())),
+                    GroupChange::AnnouncementOnly(true),
+                    GroupChange::MemberAccess(AccessRequired::Administrator),
+                    GroupChange::InviteLinkPassword("AQID".into()),
+                    GroupChange::ModifyMemberRole {
+                        aci: aci(1),
+                        role: Role::Administrator,
+                    },
+                ],
+            )
+            .unwrap();
+            assert_eq!(changed.title.as_deref(), Some("New"));
+            assert_eq!(changed.avatar, None);
+            assert_eq!(changed.disappearing_messages_timer.unwrap().duration, 60);
+            assert_eq!(changed.description.as_deref(), Some("About"));
+            assert!(changed.announcements_only);
+            let access = changed.access_control.unwrap();
+            assert_eq!(access.members, AccessRequired::Administrator);
+            assert_eq!(access.attributes, AccessRequired::Member);
+            assert_eq!(changed.invite_link_password, [1, 2, 3]);
+            assert_eq!(changed.members[0].role, Role::Administrator);
+        }
+
+        #[test]
+        fn a_change_about_someone_unknown_does_not_fit() {
+            for change in [
+                GroupChange::ModifyMemberRole {
+                    aci: aci(9),
+                    role: Role::Default,
+                },
+                GroupChange::PromotePendingMember {
+                    address: aci(9).into(),
+                    profile_key: key(1),
+                },
+                GroupChange::PromoteRequestingMember {
+                    aci: aci(9),
+                    role: Role::Default,
+                },
+            ] {
+                assert!(
+                    after(&group(), vec![change.clone()]).is_none(),
+                    "{change:?}"
+                );
+            }
+        }
     }
 }

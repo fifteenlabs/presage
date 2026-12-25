@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -20,8 +20,9 @@ use libsignal_service::{
     content::{CallMessage, Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{
-        decrypt_group, AccessControl, AccessRequired, CredentialsCache, CredentialsCacheError,
-        GroupMemberCandidate, GroupOperations, GroupsManager, Role, Timer,
+        decrypt_group, decrypt_group_context_changes, AccessControl, AccessRequired, BannedMember,
+        CredentialsCache, CredentialsCacheError, GroupChange, GroupChanges, GroupMemberCandidate,
+        GroupOperations, GroupsManager, Role, Timer,
     },
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
@@ -73,6 +74,10 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn, Instrument};
 use url::Url;
 
+use super::group_updates::{
+    apply_own_change, catch_up_for_edit, ignores_non_member, posted_message, save_left,
+    save_newest, take_signed_change, update_group_of, GroupUpdated, QueueProgress,
+};
 use crate::backup::{
     convert::BackupEdit,
     convert::{self, RecipientInfo},
@@ -138,6 +143,8 @@ pub struct Registered {
     /// distinct, so this is marginally stricter than needed, but PNI sessions
     /// are rare and the alternative is two maps to keep in step.
     pub(crate) session_locks: SessionLocks,
+    /// How far the receive loop has read; it and every clone share one.
+    pub(crate) queue_progress: QueueProgress,
 
     pub(crate) data: Arc<RegistrationData>,
     /// Our profile key: `data`'s, until the account record carries one the
@@ -162,6 +169,7 @@ impl Registered {
             receives_stories: Arc::new(AtomicBool::new(true)),
             unidentified_sender_certificate: Default::default(),
             session_locks: Default::default(),
+            queue_progress: Default::default(),
             profile_key: Arc::new(std::sync::RwLock::new(data.profile_key)),
             data: Arc::new(data),
         }
@@ -544,7 +552,7 @@ impl<S: Store> Manager<S, Registered> {
             .service_configuration()
             .zkgroup_server_public_params;
 
-        // See the note in `upsert_group`: a `ThreadRng` temporary living across the
+        // See the note in `fetch_and_store_group`: a `ThreadRng` temporary living across the
         // await below would make this future `!Send` for no reason.
         let mut csprng = StdRng::from_os_rng();
         let request =
@@ -608,7 +616,7 @@ impl<S: Store> Manager<S, Registered> {
         avatar: Option<&AvatarBytes>,
         members: &[ServiceId],
     ) -> Result<GroupMasterKeyBytes, Error<S::Error>> {
-        // See `upsert_group`: a `ThreadRng` temporary across the awaits below would make
+        // See `fetch_and_store_group`: a `ThreadRng` temporary across the awaits below would make
         // this future `!Send` for no reason.
         let mut csprng = StdRng::from_os_rng();
         let mut master_key_bytes: GroupMasterKeyBytes = [0u8; 32];
@@ -721,11 +729,13 @@ impl<S: Store> Manager<S, Registered> {
     /// Change a group's attributes in one revision.
     ///
     /// Everything set on `update` goes into a single change, so the members see one
-    /// revision bump however many fields moved. The change is built against the stored
+    /// revision bump however many fields moved. While messages that arrived offline are
+    /// still being read, this waits for the last of them, so the receive loop has to be
+    /// running and must not wait for this. The change is built against the stored
     /// revision; when another client got there first the server refuses it, and the
     /// group is refetched and the change rebuilt against what it became — a few times,
-    /// after which the conflict is returned. The group is then read back and saved, as
-    /// `create_group` does, so the local copy is canonically the server's.
+    /// after which the conflict is returned. What the others changed is saved and yielded
+    /// by the receive stream. Once the change lands it is applied to the stored group.
     ///
     /// A new photo is uploaded before the change and cached under its path once the
     /// change lands, so `retrieve_group_avatar` serves it without downloading it back.
@@ -743,11 +753,10 @@ impl<S: Store> Manager<S, Registered> {
         if update.is_empty() {
             return Err(Error::EmptyGroupUpdate);
         }
-        let local = self.stored_group(master_key_bytes).await?;
-        let clearing = update
-            .member_label_access
-            .map(|access| local.members_losing_labels(access))
-            .unwrap_or_default();
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
+        self.stored_group(master_key_bytes).await?;
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
         // Uploaded once, outside the retries: where the photo lives does not
         // depend on the revision the change is rebuilt against.
@@ -760,18 +769,25 @@ impl<S: Store> Manager<S, Registered> {
                     .await?,
             ),
         };
-        let context = self
+        let _moving = progress.moving(master_key_bytes).await;
+        let local = self.stored_group(master_key_bytes).await?;
+        let clearing = update
+            .member_label_access
+            .map(|access| local.members_losing_labels(access))
+            .unwrap_or_default();
+        let (context, change) = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
-                local.revision,
-                |operations, version, rng| {
+                started,
+                GroupBase::stored(&local),
+                |operations, base, rng| {
                     group_update_actions(
                         operations,
                         &clearing,
                         &update,
                         avatar_path.as_deref(),
-                        version,
+                        base.next_version(),
                         rng,
                     )
                 },
@@ -781,8 +797,8 @@ impl<S: Store> Manager<S, Registered> {
             self.cache_uploaded_group_avatar(master_key_bytes, bytes, path)
                 .await;
         }
-        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
-            .await?;
+        self.apply_own_group_change(&mut groups_manager, master_key_bytes, &change)
+            .await;
         Ok(context)
     }
 
@@ -809,15 +825,26 @@ impl<S: Store> Manager<S, Registered> {
     /// Whoever this account holds a profile key credential for joins outright; the
     /// rest are invited, and join when they accept. Ids that are already in the
     /// group, and this account's own, are dropped rather than sent — the server
-    /// refuses a change that re-adds a member. Everything else `update_group` says
-    /// about revisions, conflicts and telling the members holds here too; the
-    /// returned context must reach the invitees as well, which
-    /// `send_message_to_group` now does.
+    /// refuses a change that re-adds a member. It also refuses to add anyone still
+    /// banned, so an add lifts their ban in the same change. Removing a member bans
+    /// them, so they can't come back through the group link; withdrawing an
+    /// invitation doesn't. Signal-Android and Signal-Desktop do the same.
+    ///
+    /// Someone already gone from the server's copy is neither removed nor banned.
+    /// If that leaves nothing to change, the returned context carries no change,
+    /// only the group's current revision.
+    ///
+    /// Everything else `update_group` says about revisions, conflicts and telling
+    /// the members holds here too; the returned context must reach the invitees as
+    /// well, which `send_message_to_group` now does.
     pub async fn update_group_members(
         &mut self,
         master_key_bytes: &GroupMasterKeyBytes,
         mut update: GroupMembersUpdate,
     ) -> Result<GroupContextV2, Error<S::Error>> {
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         if !local.is_member(self_aci) {
@@ -831,33 +858,71 @@ impl<S: Store> Manager<S, Registered> {
         if update.is_empty() {
             return Err(Error::EmptyGroupMembersUpdate);
         }
-        let candidates = self.group_member_candidates(&update.add).await?;
         let server_public_params = self
             .state
             .service_configuration()
             .zkgroup_server_public_params;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let context = self
+        let (candidates, server) = if update.add.is_empty() && update.remove.is_empty() {
+            (Vec::new(), None)
+        } else {
+            // Only the server's copy says who is banned.
+            let mut csprng = StdRng::from_os_rng();
+            let (candidates, server) = future::try_join(
+                self.group_member_candidates(&update.add),
+                fetch_group(&mut groups_manager, &mut csprng, master_key_bytes),
+            )
+            .await?;
+            (candidates, Some(server))
+        };
+        let _moving = progress.moving(master_key_bytes).await;
+        let base = match &server {
+            Some(server) => {
+                self.catch_up_group_for_edit(
+                    &mut groups_manager,
+                    master_key_bytes,
+                    server.version,
+                    started,
+                )
+                .await?;
+                GroupBase::server(server)
+            }
+            None => GroupBase::stored(&self.stored_group(master_key_bytes).await?),
+        };
+        let applied = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
-                local.revision,
-                |operations, version, _| {
+                started,
+                base,
+                |operations, base, _| {
                     group_members_actions(
                         operations,
                         self_aci,
                         &candidates,
                         &update,
                         &server_public_params,
-                        version,
+                        base,
                     )
                 },
             )
-            .await?;
-        self.save_group_from_server(&mut groups_manager, master_key_bytes, &local)
-            .await?;
-        Ok(context)
+            .await;
+        match applied {
+            Ok((context, change)) => {
+                self.apply_own_group_change(&mut groups_manager, master_key_bytes, &change)
+                    .await;
+                return Ok(context);
+            }
+            Err(Error::EmptyGroupMembersUpdate) => {}
+            Err(error) => return Err(error),
+        }
+        let revision = self.stored_group(master_key_bytes).await?.revision;
+        Ok(GroupContextV2 {
+            master_key: Some(master_key_bytes.to_vec()),
+            revision: Some(revision),
+            group_change: None,
+        })
     }
 
     /// Leave a group, promoting `promote_to_admin` on the way out.
@@ -876,6 +941,11 @@ impl<S: Store> Manager<S, Registered> {
         master_key_bytes: &GroupMasterKeyBytes,
         promote_to_admin: &[Aci],
     ) -> Result<GroupContextV2, Error<S::Error>> {
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let _moving = progress.moving(master_key_bytes).await;
         let self_aci = self.state.data.service_ids.aci();
         let local = self.stored_group(master_key_bytes).await?;
         let pending_self = local.is_pending(ServiceId::from(self_aci));
@@ -886,27 +956,28 @@ impl<S: Store> Manager<S, Registered> {
             return Err(Error::LastAdminMustPromote);
         }
 
-        let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let context = self
+        let (context, _) = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
-                local.revision,
-                |operations, version, _| {
+                started,
+                GroupBase::stored(&local),
+                |operations, base, _| {
                     leave_actions(
                         operations,
                         self_aci,
                         pending_self,
                         promote_to_admin,
-                        version,
+                        base.next_version(),
                     )
                 },
             )
             .await?;
 
-        let mut left = local;
+        // Read again: a conflict brings the copy up.
+        let mut left = self.stored_group(master_key_bytes).await?;
         left.mark_left(self_aci, promote_to_admin, context.revision);
-        self.store.save_group(*master_key_bytes, left).await?;
+        save_left(&self.store, &progress, *master_key_bytes, left).await?;
         Ok(context)
     }
 
@@ -920,25 +991,53 @@ impl<S: Store> Manager<S, Registered> {
             .ok_or(Error::UnknownGroup)
     }
 
-    /// Read the group back from the server and store it, keeping what only this
-    /// device knows — the canonical state after a change, as `create_group` does.
-    async fn save_group_from_server(
-        &mut self,
+    /// [`catch_up_for_edit`] with what this manager holds.
+    async fn catch_up_group_for_edit(
+        &self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
-        local: &Group,
+        revision: u32,
+        started: u64,
     ) -> Result<(), Error<S::Error>> {
-        let mut csprng = StdRng::from_os_rng();
-        let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
-        self.store
-            .save_group(*master_key_bytes, Group::from_server(server, Some(local)))
-            .await?;
-        Ok(())
+        // First, so that nothing slow comes between showing what others changed and
+        // storing the group.
+        let mut websocket = self.identified_websocket(false).await?;
+        catch_up_for_edit(
+            &mut self.store.clone(),
+            &mut websocket,
+            groups_manager,
+            &self.state.queue_progress,
+            *master_key_bytes,
+            revision,
+            started,
+            self.state.data.service_ids.aci(),
+        )
+        .await
     }
 
-    /// Build a change against the stored revision, PATCH it, and rebuild it against
+    async fn apply_own_group_change(
+        &self,
+        groups_manager: &mut GroupsManager<GroupCredentials>,
+        master_key_bytes: &GroupMasterKeyBytes,
+        change: &GroupChanges,
+    ) {
+        apply_own_change(
+            &self.store,
+            groups_manager,
+            &self.state.queue_progress,
+            *master_key_bytes,
+            change,
+            self.state.data.service_ids.aci(),
+        )
+        .await
+    }
+
+    /// Build a change against `base`, PATCH it, and rebuild it against
     /// the server's copy when another client got there first — a few times, then the
-    /// conflict is the caller's. Returns the context carrying the signed change.
+    /// conflict is the caller's. Each time, the stored group first catches up with that
+    /// copy, so the change is always the next one for it. Returns the context carrying
+    /// the signed change, and the change itself, for the caller to apply. The caller
+    /// holds [`QueueProgress::moving`].
     ///
     /// The caller's groups manager is used throughout, so one change and what goes
     /// with it — an upload, the read-back — share one day's group credential.
@@ -946,50 +1045,71 @@ impl<S: Store> Manager<S, Registered> {
         &self,
         groups_manager: &mut GroupsManager<GroupCredentials>,
         master_key_bytes: &GroupMasterKeyBytes,
-        stored_revision: u32,
+        started: u64,
+        mut base: GroupBase,
         mut build: impl FnMut(
             &GroupOperations,
-            u32,
+            &GroupBase,
             &mut StdRng,
         ) -> Result<group_change::Actions, Error<S::Error>>,
-    ) -> Result<GroupContextV2, Error<S::Error>> {
-        // Seeded from the OS so the future stays `Send` — see `upsert_group`.
+    ) -> Result<(GroupContextV2, GroupChanges), Error<S::Error>> {
+        // Seeded from the OS so the future stays `Send` — see `fetch_and_store_group`.
         let mut csprng = StdRng::from_os_rng();
         let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
             GroupMasterKey::new(*master_key_bytes),
         ));
 
-        let mut revision = stored_revision;
         let mut conflicts = 0;
         let (signed_change, applied_revision) = loop {
-            let version = revision + 1;
-            let actions = build(&operations, version, &mut csprng)?;
+            let actions = build(&operations, &base, &mut csprng)?;
             match groups_manager
                 .patch_group(&mut csprng, master_key_bytes, actions)
                 .await
             {
-                Ok(change) => break (change, version),
+                Ok(change) => break (change, base.next_version()),
                 Err(ServiceError::GroupChangeConflict)
                     if conflicts < GROUP_UPDATE_CONFLICT_RETRIES =>
                 {
                     conflicts += 1;
                     let server = fetch_group(groups_manager, &mut csprng, master_key_bytes).await?;
                     debug!(
-                        from = revision,
+                        from = base.revision,
                         to = server.version,
                         "the group moved under the change; rebuilding it"
                     );
-                    revision = server.version;
+                    self.catch_up_group_for_edit(
+                        groups_manager,
+                        master_key_bytes,
+                        server.version,
+                        started,
+                    )
+                    .await?;
+                    base = GroupBase::server(&server);
                 }
                 Err(error) => return Err(error.into()),
             }
         };
 
-        Ok(GroupContextV2 {
+        let context = GroupContextV2 {
             master_key: Some(master_key_bytes.to_vec()),
             revision: Some(applied_revision),
             group_change: Some(signed_change.encode_to_vec()),
-        })
+        };
+        // It has landed: failing now would invite making it again. Without it, our copy
+        // follows the log instead.
+        let change = operations
+            .decrypt_group_change(signed_change)
+            .unwrap_or_else(|error| {
+                warn!(%error, "could not read the group change just made");
+                GroupChanges {
+                    group_id: [0; 32],
+                    editor: self.state.data.service_ids.aci(),
+                    version: applied_revision,
+                    changes: vec![],
+                    change_epoch: u32::MAX,
+                }
+            });
+        Ok((context, change))
     }
 
     /// One member's credential, or `None` with a reason logged. Never fails the caller.
@@ -1111,6 +1231,9 @@ impl<S: Store> Manager<S, Registered> {
         Ok(profile)
     }
 
+    /// The photo of a group, fetching the group first if it isn't stored at the version
+    /// the context names. Until the messages that arrived offline are read, that is
+    /// [`Error::QueueNotRead`] instead: the group's newest state would be ahead of them.
     pub async fn retrieve_group_avatar(
         &mut self,
         context: GroupContextV2,
@@ -1129,11 +1252,14 @@ impl<S: Store> Manager<S, Registered> {
             .is_some_and(|group| group.is_current_at(context.revision()))
         {
             local
+        } else if self.state.queue_progress.is_reading() {
+            return Err(Error::QueueNotRead);
         } else {
             let gm = gm.insert(Box::pin(self.groups_manager()).await?);
             refresh_group(
                 &self.store,
                 gm,
+                &self.state.queue_progress,
                 master_key_bytes,
                 local,
                 self.state.data.service_ids.aci(),
@@ -1287,13 +1413,19 @@ impl<S: Store> Manager<S, Registered> {
             service_cipher_aci: ServiceCipher<AciStore>,
             service_cipher_pni: ServiceCipher<PniStore>,
             groups_manager: GroupsManager<GroupCredentials>,
+            queue_progress: QueueProgress,
             service_ids: ServiceIds,
             message_sender: MessageSender<AciStore>,
             master_key: Option<MasterKey>,
             account_entropy_pool: Option<AccountEntropyPool>,
             registration_type: RegistrationType,
+            /// Read and saved, and still to be yielded.
+            pending: VecDeque<Received>,
             _refresh_registration: future::RemoteHandle<()>,
         }
+
+        // Before connecting, so that nothing refreshes groups in the meantime.
+        self.state.queue_progress.reading();
 
         let identified_push_service = self.identified_push_service();
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
@@ -1350,11 +1482,13 @@ impl<S: Store> Manager<S, Registered> {
             service_cipher_aci: self.new_service_cipher_aci(),
             service_cipher_pni: self.new_service_cipher_pni(),
             groups_manager: Box::pin(self.groups_manager()).await?,
+            queue_progress: self.state.queue_progress.clone(),
             service_ids: self.state.data.service_ids.clone(),
             message_sender: self.new_message_sender().await?,
             master_key: self.master_key().await?,
             account_entropy_pool: self.account_entropy_pool().await?,
             registration_type: self.registration_type(),
+            pending: VecDeque::new(),
             _refresh_registration: refresh_registration_handle,
         };
 
@@ -1365,11 +1499,22 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
-                    match state.encrypted_messages.next().await {
+                    if let Some(received) = state.pending.pop_front() {
+                        return Some((received, state));
+                    }
+                    let incoming = tokio::select! {
+                        found = state.queue_progress.next_found() => {
+                            state.pending.push_back(Received::Content(Box::new(found)));
+                            continue;
+                        }
+                        incoming = state.encrypted_messages.next() => incoming,
+                    };
+                    match incoming {
                         Some(Ok(Incoming::Envelope {
                             envelope,
                             server_delivered_timestamp,
                         })) => {
+                            state.queue_progress.message_read();
                             let failed_timestamp = envelope.client_timestamp();
                             let opened = {
                                 // the permit is released at the end of the block (impl Drop)
@@ -1407,7 +1552,13 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                             };
                             match opened {
-                                Ok(Some(content)) => {
+                                Ok(Some(mut content)) => {
+                                    // First, so nothing below takes a forged change for real.
+                                    let group_change = take_signed_change(
+                                        state.groups_manager.server_public_params(),
+                                        &mut content.body,
+                                    );
+
                                     // Before anything is saved, yielded or acknowledged, so a
                                     // blocked contact gets no delivery receipt and the client
                                     // never shows, counts or downloads what they sent.
@@ -1732,13 +1883,54 @@ impl<S: Store> Manager<S, Registered> {
                                     // makes an admin counts as one, and before it is saved or
                                     // yielded, so the client never shows it or sends a
                                     // delivery receipt for it.
-                                    let group = group_after_update(
+                                    let GroupUpdated {
+                                        group,
+                                        missed,
+                                        nothing_new,
+                                    } = update_group_of(
                                         &state.store,
                                         &mut state.groups_manager,
-                                        &content.body,
+                                        &state.queue_progress,
+                                        &content,
+                                        group_change.as_ref(),
                                         state.service_ids.aci(),
                                     )
                                     .await;
+                                    // Saved in order, ahead of the message that led to them.
+                                    for change in missed {
+                                        if let Err(error) = save_message(
+                                            &mut state.store,
+                                            &mut state.identified_websocket,
+                                            change.clone(),
+                                            None,
+                                        )
+                                        .await
+                                        {
+                                            error!(%error, "error saving a missed group change");
+                                        }
+                                        state
+                                            .pending
+                                            .push_back(Received::Content(Box::new(change)));
+                                    }
+                                    if nothing_new {
+                                        debug!("skipping a group change that is shown already");
+                                        continue;
+                                    }
+                                    if group.as_ref().is_some_and(|group| {
+                                        ignores_non_member(
+                                            &content.body,
+                                            group,
+                                            &content.metadata.sender,
+                                            state.service_ids.aci(),
+                                        )
+                                    }) {
+                                        info!(
+                                            sender = %content.metadata.sender.service_id_string(),
+                                            timestamp = content.metadata.client_timestamp.timestamp_millis(),
+                                            "dropping a message to a group that its sender or this account isn't in"
+                                        );
+                                        continue;
+                                    }
                                     if group.is_some_and(|group| {
                                         ignores_announcement_only(
                                             &content.body,
@@ -1765,7 +1957,10 @@ impl<S: Store> Manager<S, Registered> {
                                         error!(%error, "error saving message to store");
                                     }
 
-                                    return Some((Received::Content(Box::new(content)), state));
+                                    state
+                                        .pending
+                                        .push_back(Received::Content(Box::new(content)));
+                                    continue;
                                 }
                                 Ok(None) => {
                                     debug!("empty envelope, message will be skipped!")
@@ -1826,6 +2021,7 @@ impl<S: Store> Manager<S, Registered> {
                         }
                         Some(Ok(Incoming::QueueEmpty)) => {
                             debug!("got empty queue");
+                            state.queue_progress.read();
                             if state.account_entropy_pool.is_none() {
                                 debug!("device does not have the needed keys; requesting from primary device");
 
@@ -1852,6 +2048,7 @@ impl<S: Store> Manager<S, Registered> {
                             return Some((Received::QueueEmpty, state));
                         }
                         Some(Ok(Incoming::Disconnected(reason))) => {
+                            state.queue_progress.reading();
                             return Some((Received::Disconnected(reason), state));
                         }
                         Some(Err(error)) => {
@@ -2244,6 +2441,7 @@ impl<S: Store> Manager<S, Registered> {
         master_key: GroupMasterKeyBytes,
         edit: impl FnOnce(&mut Group),
     ) -> Result<(), Error<S::Error>> {
+        let _moving = self.state.queue_progress.moving(&master_key).await;
         let mut group = self.stored_group(&master_key).await?;
         edit(&mut group);
         self.store.save_group(master_key, group).await?;
@@ -2344,6 +2542,9 @@ impl<S: Store> Manager<S, Registered> {
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
     /// [None] such that the chat will keep the current expire timer, as well as potentially attach
     /// link previews. The actually sent message is returned.
+    ///
+    /// A group that isn't loaded yet waits for the messages that arrived offline, like
+    /// [`Self::update_group`], and can return [`Error::Timeout`].
     pub async fn send_message_to_group(
         &mut self,
         master_key_bytes: &[u8],
@@ -2366,16 +2567,25 @@ impl<S: Store> Manager<S, Registered> {
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
         let self_aci = self.state.data.service_ids.aci();
-        let Some(group) = upsert_group(
-            &self.store,
-            &mut groups_manager,
-            &master_key_bytes,
-            &0,
-            self_aci,
-        )
-        .await?
-        else {
-            return Err(Error::UnknownGroup);
+        let group = match load_group(&self.store, master_key_bytes).await {
+            Some(group) if !group.needs_hydration => group,
+            _ => {
+                // The messages still to be read may bring the group along.
+                self.state.queue_progress.until_read_for_edit().await?;
+                match load_group(&self.store, master_key_bytes).await {
+                    Some(group) if !group.needs_hydration => group,
+                    local => refresh_group(
+                        &self.store,
+                        &mut groups_manager,
+                        &self.state.queue_progress,
+                        master_key_bytes,
+                        local,
+                        self_aci,
+                    )
+                    .await?
+                    .ok_or(Error::UnknownGroup)?,
+                }
+            }
         };
 
         stamp_group_context(&mut content_body, &master_key_bytes, group.revision);
@@ -2384,7 +2594,7 @@ impl<S: Store> Manager<S, Registered> {
         let self_id = ServiceId::from(self_aci);
         // Invitees rarely have a profile key on file, so they get an identified send.
         let mut recipients = Vec::new();
-        for service_id in group_recipients(&group, self_id, carries_group_change(&content_body)) {
+        for service_id in group_recipients(&group, self_id, signed_group_change(&content_body)) {
             let unidentified_access =
                 self.store
                     .profile_key(&service_id)
@@ -2420,10 +2630,11 @@ impl<S: Store> Manager<S, Registered> {
                     debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
                     None
                 }
-                // An invitee we could not reach still has the invitation on the
-                // group server; the members' delivery is what the caller is owed.
-                Err(error) if group.is_pending(service_id) => {
-                    debug!(%error, service_id = %service_id.service_id_string(), "could not deliver to an invitee");
+                // The group server still has the change for an invitee or a removed
+                // member we could not reach; the members' delivery is what the caller
+                // is owed.
+                Err(error) if !service_id.aci().is_some_and(|aci| group.is_member(aci)) => {
+                    debug!(%error, service_id = %service_id.service_id_string(), "could not deliver to someone who isn't a member");
                     None
                 }
                 Err(error) => Some(error),
@@ -3137,12 +3348,16 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
+    /// Fetches the groups known only by their key, or restored from a backup.
+    ///
+    /// Waits, like [`Self::update_group`], for the messages that arrived offline to be
+    /// read: until then each group is brought along by its own messages.
     pub async fn hydrate_groups(&mut self) -> Result<(), Error<S::Error>> {
         // Each worker owns a `GroupsManager` and fetches one credential, so this
         // bounds both — not the number of groups.
         const HYDRATION_WORKERS: usize = 5;
 
-        let stubs: Vec<libsignal_service::zkgroup::GroupMasterKeyBytes> = self
+        let waiting: Vec<GroupMasterKeyBytes> = self
             .store
             .groups()
             .await?
@@ -3153,6 +3368,21 @@ impl<S: Store> Manager<S, Registered> {
             .filter(|(_, g)| g.needs_hydration)
             .map(|(mk, _)| mk)
             .collect();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        self.state.queue_progress.until_read().await?;
+
+        // Messages may have brought some of them along meanwhile.
+        let mut stubs = Vec::with_capacity(waiting.len());
+        for master_key in waiting {
+            if load_group(&self.store, master_key)
+                .await
+                .is_some_and(|group| group.needs_hydration)
+            {
+                stubs.push(master_key);
+            }
+        }
 
         info!(count = stubs.len(), "hydrating groups");
         let Some(&first) = stubs.first() else {
@@ -3203,6 +3433,7 @@ impl<S: Store> Manager<S, Registered> {
             match fetch_and_store_group(
                 &self.store,
                 &mut groups_manager,
+                &self.state.queue_progress,
                 master_key,
                 local,
                 self_aci,
@@ -3870,7 +4101,7 @@ const MAX_INLINE_BODY_SIZE_BYTES: usize = 2048;
 
 pub const LONG_TEXT_CONTENT_TYPE: &str = "text/x-signal-plain";
 
-fn data_message_mut(body: &mut ContentBody) -> Option<&mut DataMessage> {
+pub(super) fn data_message_mut(body: &mut ContentBody) -> Option<&mut DataMessage> {
     match body {
         ContentBody::DataMessage(m) => Some(m),
         ContentBody::EditMessage(EditMessage { data_message, .. }) => data_message.as_mut(),
@@ -3904,6 +4135,13 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
 /// loses three races in a row is contending with something the user should see.
 const GROUP_UPDATE_CONFLICT_RETRIES: u32 = 3;
 
+/// When an edit starts, for dating what it finds others changed before it. The client
+/// dates the edit's own message itself, usually just before calling, so this is a little
+/// earlier to keep them in order.
+fn edit_time() -> u64 {
+    (chrono::Utc::now() - chrono::Duration::seconds(1)).timestamp_millis() as u64
+}
+
 /// The server's current copy of a group, decrypted.
 /// The day's group auth credentials, as libsignal caches them, but ours to keep: a
 /// pass that runs several `GroupsManager`s fills one of these through a manager that
@@ -3911,7 +4149,7 @@ const GROUP_UPDATE_CONFLICT_RETRIES: u32 = 3;
 /// pass rather than once per manager. libsignal never clears the cache and writes it
 /// only on a miss for today's key, so a seeded copy is never refetched.
 #[derive(Clone, Default)]
-struct GroupCredentials(HashMap<u64, AuthCredentialWithPniResponse>);
+pub(super) struct GroupCredentials(HashMap<u64, AuthCredentialWithPniResponse>);
 
 impl CredentialsCache for GroupCredentials {
     fn clear(&mut self) -> Result<(), CredentialsCacheError> {
@@ -3944,6 +4182,44 @@ async fn fetch_group<E: std::error::Error>(
         .fetch_encrypted_group(csprng, master_key_bytes)
         .await?;
     Ok(decrypt_group(master_key_bytes, encrypted)?)
+}
+
+/// How many bans a group keeps: Signal-Android's default for the group size limit,
+/// which it and Signal-Desktop also use for bans.
+const MAX_BANNED_MEMBERS: usize = 1001;
+
+/// The copy of a group a change is built against.
+struct GroupBase {
+    revision: u32,
+    members: Vec<Aci>,
+    /// Empty for a stored group, which doesn't keep them.
+    banned: Vec<BannedMember>,
+}
+
+impl GroupBase {
+    fn stored(group: &Group) -> Self {
+        Self {
+            revision: group.revision,
+            members: group.members.iter().map(|m| m.aci).collect(),
+            banned: Vec::new(),
+        }
+    }
+
+    fn server(group: &libsignal_service::groups_v2::Group) -> Self {
+        Self {
+            revision: group.version,
+            members: group.members.iter().map(|m| m.aci).collect(),
+            banned: group.members_banned.clone(),
+        }
+    }
+
+    fn is_banned(&self, service_id: ServiceId) -> bool {
+        self.banned.iter().any(|m| m.user_id == service_id)
+    }
+
+    fn next_version(&self) -> u32 {
+        self.revision + 1
+    }
 }
 
 /// `avatar_path` stands for `update.avatar`, already uploaded: the CDN path of the
@@ -3990,18 +4266,51 @@ fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
     })
 }
 
+/// Who a membership change bans, and whose ban it lifts: everyone it adds, and
+/// the oldest bans when the new ones don't fit.
+fn ban_changes(
+    base: &GroupBase,
+    self_aci: Aci,
+    candidates: &[GroupMemberCandidate],
+    removed: &[Aci],
+) -> (Vec<ServiceId>, Vec<ServiceId>) {
+    let to_ban: Vec<_> = removed
+        .iter()
+        .filter(|aci| **aci != self_aci)
+        .map(|aci| ServiceId::from(*aci))
+        .filter(|id| !base.is_banned(*id))
+        .collect();
+    let mut to_unban: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.service_id)
+        .filter(|id| base.is_banned(*id))
+        .collect();
+    if !to_ban.is_empty() {
+        let mut kept: Vec<_> = base
+            .banned
+            .iter()
+            .filter(|m| !to_unban.contains(&m.user_id))
+            .collect();
+        kept.sort_by_key(|m| m.timestamp);
+        let excess = (kept.len() + to_ban.len()).saturating_sub(MAX_BANNED_MEMBERS);
+        to_unban.extend(kept.iter().take(excess).map(|m| m.user_id));
+    }
+    (to_ban, to_unban)
+}
+
 fn group_members_actions<E: std::error::Error>(
     operations: &GroupOperations,
     self_aci: Aci,
     candidates: &[GroupMemberCandidate],
     update: &GroupMembersUpdate,
     server_public_params: &ServerPublicParams,
-    version: u32,
+    base: &GroupBase,
 ) -> Result<group_change::Actions, Error<E>> {
-    let mut actions = group_change::Actions {
-        version,
+    let unchanged = group_change::Actions {
+        version: base.next_version(),
         ..Default::default()
     };
+    let mut actions = unchanged.clone();
     for candidate in candidates {
         match &candidate.credential {
             Some(credential) => {
@@ -4022,10 +4331,27 @@ fn group_members_actions<E: std::error::Error>(
             ),
         }
     }
-    for aci in &update.remove {
+    let removed: Vec<_> = update
+        .remove
+        .iter()
+        .copied()
+        .filter(|aci| base.members.contains(aci))
+        .collect();
+    for aci in &removed {
         actions
             .delete_members
             .push(operations.build_remove_member_action(*aci)?);
+    }
+    let (to_ban, to_unban) = ban_changes(base, self_aci, candidates, &removed);
+    for service_id in to_ban {
+        actions
+            .add_members_banned
+            .push(operations.build_add_banned_member_action(service_id)?);
+    }
+    for service_id in to_unban {
+        actions
+            .delete_members_banned
+            .push(operations.build_delete_banned_member_action(service_id)?);
     }
     for service_id in &update.remove_pending {
         actions
@@ -4041,6 +4367,9 @@ fn group_members_actions<E: std::error::Error>(
         actions
             .modify_member_roles
             .push(operations.build_modify_member_role_action(*aci, Role::Default)?);
+    }
+    if actions == unchanged {
+        return Err(Error::EmptyGroupMembersUpdate);
     }
     Ok(actions)
 }
@@ -4084,25 +4413,10 @@ fn leave_orphans_the_group(group: &Group, self_aci: Aci, promote_to_admin: &[Aci
         && !others.any(|m| m.role == Role::Administrator || promote_to_admin.contains(&m.aci))
 }
 
-async fn upsert_group<S: Store>(
+pub(super) async fn load_group<S: Store>(
     store: &S,
-    groups_manager: &mut GroupsManager<GroupCredentials>,
-    master_key_bytes: &[u8],
-    revision: &u32,
-    self_aci: Aci,
-) -> Result<Option<Group>, Error<S::Error>> {
-    let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
-    let local = load_group(store, master_key).await;
-    if local
-        .as_ref()
-        .is_some_and(|group| group.is_current_at(*revision))
-    {
-        return Ok(local);
-    }
-    refresh_group(store, groups_manager, master_key, local, self_aci).await
-}
-
-async fn load_group<S: Store>(store: &S, master_key: GroupMasterKeyBytes) -> Option<Group> {
+    master_key: GroupMasterKeyBytes,
+) -> Option<Group> {
     match store.group(master_key).await {
         Ok(Some(group)) => {
             debug!(group_name =? group.title, "loaded group from local db");
@@ -4116,76 +4430,19 @@ async fn load_group<S: Store>(store: &S, master_key: GroupMasterKeyBytes) -> Opt
     }
 }
 
-/// The group a received message belongs to, as it stands after the
-/// message's own group update: a message that names its group's revision
-/// first brings the stored group up to it, and one that names no revision is
-/// checked against the stored group. A typing message names its group by id
-/// and carries no update.
-///
-/// `None` for a message outside a group, for a group that can't be read, and
-/// when the update couldn't reach the named revision: the stored copy left
-/// then is older than the message, so it can't say what the message was
-/// allowed to do.
-async fn group_after_update<S: Store>(
-    store: &S,
-    groups_manager: &mut GroupsManager<GroupCredentials>,
-    body: &ContentBody,
-    self_aci: Aci,
-) -> Option<Group> {
-    if let ContentBody::TypingMessage(typing) = body {
-        let id = typing.group_id.as_deref()?;
-        return group_by_id(store, id).await.unwrap_or_else(|error| {
-            warn!(%error, "could not read the group of a typing message");
-            None
-        });
-    }
-    let context = posted_message(body)?.group_v2.as_ref()?;
-    let master_key = context.master_key.as_deref()?;
-    match context.revision {
-        Some(revision) => upsert_group(store, groups_manager, master_key, &revision, self_aci)
-            .await
-            .ok()
-            .flatten()
-            .inspect(|group| trace!(?group, "upserted group"))
-            .filter(|group| group.revision >= revision),
-        None => group_by_master_key(store, Some(master_key))
-            .await
-            .unwrap_or_else(|error| {
-                warn!(%error, "could not read the group of a message");
-                None
-            }),
-    }
-}
-
-/// The data message a received message posts: a data message itself, the
-/// new version an edit carries, or what a sent transcript says our other
-/// device sent or edited.
-fn posted_message(body: &ContentBody) -> Option<&DataMessage> {
-    match body {
-        ContentBody::DataMessage(message) => Some(message),
-        ContentBody::EditMessage(edit) => edit.data_message.as_ref(),
-        ContentBody::SynchronizeMessage(SyncMessage {
-            content: Some(SyncContent::Sent(sent)),
-            ..
-        }) => sent
-            .message
-            .as_ref()
-            .or_else(|| sent.edit_message.as_ref()?.data_message.as_ref()),
-        _ => None,
-    }
-}
-
 /// Fetches the group from the server over `local` and stores it; when the fetch
 /// fails the stored copy, if any, is what the caller gets.
 async fn refresh_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     local: Option<Group>,
     self_aci: Aci,
 ) -> Result<Option<Group>, Error<S::Error>> {
     debug!("fetching and saving group");
-    match fetch_and_store_group(store, groups_manager, master_key, local, self_aci).await {
+    match fetch_and_store_group(store, groups_manager, progress, master_key, local, self_aci).await
+    {
         Ok(group) => Ok(group),
         Err(error) => {
             warn!(%error, "failed to fetch encrypted group");
@@ -4194,20 +4451,47 @@ async fn refresh_group<S: Store>(
     }
 }
 
-/// The one way a group reaches the store from the server, shared by boot-time
-/// hydration and the receive path. The credential is checked before the group so
-/// that an unauthorised account surfaces as `Unauthorized` from here rather than as
-/// every group refusing it — 401 and 403 both arrive as that variant. A group the
-/// server refuses (403, or 404 for one that no longer exists) is what Signal-Desktop
-/// records as left: the local copy minus this account, and no longer waiting for a
-/// hydration that will never come.
-async fn fetch_and_store_group<S: Store>(
+/// Fetches the newest state of a group and stores it, for hydration and for a send. The
+/// caller must not hold [`QueueProgress::moving`]: this takes it, once it has the state.
+pub(super) async fn fetch_and_store_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentials>,
+    progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     local: Option<Group>,
     self_aci: Aci,
 ) -> Result<Option<Group>, Error<S::Error>> {
+    let group = match fetch_newest_group(groups_manager, master_key, local, self_aci).await? {
+        Newest::State(group) | Newest::Refused(Some(group)) => group,
+        Newest::Refused(None) => {
+            warn!("the group is no longer stored; nothing to record");
+            return Ok(None);
+        }
+    };
+    let _moving = progress.moving(&master_key).await;
+    save_newest(store, progress, master_key, group)
+        .await
+        .map(Some)
+}
+
+/// What the server says of a group when asked for its newest state.
+pub(super) enum Newest {
+    State(Group),
+    /// The server refuses the group (403, or 404 for one that no longer exists): what
+    /// Signal-Desktop records as left. That is the local copy, if there is one, minus
+    /// this account, and no longer waiting for a hydration that will never come.
+    Refused(Option<Group>),
+}
+
+/// Fetches the newest state of a group, without storing it. The credential is checked
+/// before the group so that an unauthorised account surfaces as `Unauthorized` from here
+/// rather than as every group refusing it — 401 and 403 both arrive as that variant.
+pub(super) async fn fetch_newest_group<E: std::error::Error>(
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    master_key: GroupMasterKeyBytes,
+    local: Option<Group>,
+    self_aci: Aci,
+) -> Result<Newest, Error<E>> {
     // Seeded from the OS rather than `rand::rng()` so the future stays `Send`: a
     // `ThreadRng` temporary living across the awaits below would make this future,
     // and everything calling it, `!Send` for no reason.
@@ -4219,22 +4503,17 @@ async fn fetch_and_store_group<S: Store>(
         )
         .await?;
 
-    let group =
-        match fetch_group::<S::Error>(groups_manager, &mut csprng, master_key.as_ref()).await {
-            Ok(server) => Group::from_server(server, local.as_ref()),
-            Err(Error::ServiceError(ServiceError::Unauthorized | ServiceError::NotFoundError)) => {
-                info!("the group server refused the group; recording it as left");
-                let Some(mut denied) = local else {
-                    warn!("the group is no longer stored; nothing to record");
-                    return Ok(None);
-                };
-                denied.mark_denied(self_aci);
-                denied
-            }
-            Err(e) => return Err(e),
-        };
-    store.save_group(master_key, group).await?;
-    Ok(store.group(master_key).await?)
+    match fetch_group::<E>(groups_manager, &mut csprng, master_key.as_ref()).await {
+        Ok(server) => Ok(Newest::State(Group::from_server(server, local.as_ref()))),
+        Err(Error::ServiceError(ServiceError::Unauthorized | ServiceError::NotFoundError)) => {
+            info!("the group server refused the group; it counts as left");
+            Ok(Newest::Refused(local.map(|mut left| {
+                left.mark_denied(self_aci);
+                left
+            })))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The sync message body that tells the other devices about an install or a
@@ -4411,38 +4690,63 @@ fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes,
     }
 }
 
-/// Whether a group message carries a signed group change, the only group
-/// message pending invitees receive.
-fn carries_group_change(body: &ContentBody) -> bool {
-    matches!(
-        body,
-        ContentBody::DataMessage(DataMessage {
-            group_v2: Some(GroupContextV2 {
-                group_change: Some(_),
-                ..
-            }),
-            ..
-        })
-    )
+/// The context of a group message that carries a signed group change, the only
+/// group message that goes to people who aren't members.
+pub(super) fn signed_group_change(body: &ContentBody) -> Option<&GroupContextV2> {
+    match body {
+        ContentBody::DataMessage(message) => message
+            .group_v2
+            .as_ref()
+            .filter(|context| context.group_change.is_some()),
+        _ => None,
+    }
 }
 
-/// Who a group message goes to: every member but us, and the pending
-/// invitees too when the message is a group change, since the change that
-/// invited them is how they learn of the invitation and read the master key.
-/// Signal-Android and Desktop send ordinary group messages to full members
-/// only.
-fn group_recipients(group: &Group, self_id: ServiceId, invitees: bool) -> Vec<ServiceId> {
-    let invitees = invitees
-        .then_some(&group.pending_members)
-        .into_iter()
-        .flatten()
-        .map(|pending| pending.service_id());
-    group
+/// Who a group message goes to: every member but us. A group change also goes to
+/// the pending invitees, who learn of the invitation and read the master key from
+/// it, and to everyone it removes, who would otherwise still think they are in the
+/// group. Signal-Android and Signal-Desktop do the same.
+fn group_recipients(
+    group: &Group,
+    self_id: ServiceId,
+    change: Option<&GroupContextV2>,
+) -> Vec<ServiceId> {
+    let mut recipients: Vec<_> = group
         .members
         .iter()
         .map(|member| ServiceId::from(member.aci))
-        .chain(invitees)
-        .filter(|id| *id != self_id)
+        .collect();
+    if let Some(change) = change {
+        recipients.extend(group.pending_members.iter().map(|p| p.service_id()));
+        for removed in removed_by(change) {
+            if !recipients.contains(&removed) {
+                recipients.push(removed);
+            }
+        }
+    }
+    recipients.retain(|id| *id != self_id);
+    recipients
+}
+
+/// The members, invitees and people asking to join that a group change removes.
+fn removed_by(change: &GroupContextV2) -> Vec<ServiceId> {
+    let changes = match decrypt_group_context_changes(change) {
+        Ok(changes) => changes,
+        Err(error) => {
+            warn!(%error, "can't read who a group change removes, so they won't be told");
+            None
+        }
+    };
+    changes
+        .into_iter()
+        .flat_map(|changes| changes.changes)
+        .filter_map(|change| match change {
+            GroupChange::DeleteMember(aci) | GroupChange::DeleteRequestingMember(aci) => {
+                Some(aci.into())
+            }
+            GroupChange::DeletePendingMember(id) => Some(id),
+            _ => None,
+        })
         .collect()
 }
 
@@ -4567,7 +4871,7 @@ async fn group_by_master_key<S: Store>(
     store.group(master_key).await
 }
 
-async fn group_by_id<S: Store>(
+pub(super) async fn group_by_id<S: Store>(
     store: &S,
     id: &[u8],
 ) -> Result<Option<Group>, S::ContentsStoreError> {
@@ -4580,7 +4884,7 @@ async fn group_by_id<S: Store>(
     }
 }
 
-async fn save_message<S: Store>(
+pub(super) async fn save_message<S: Store>(
     store: &mut S,
     identified_websocket: &mut websocket::SignalWebSocket<websocket::Identified>,
     message: Content,
@@ -4655,7 +4959,7 @@ async fn save_message<S: Store>(
             }
 
             // Note: The expire timer fields of data messages are only for contacts.
-            // Expire timers are handled for groups via upsert_group due to a revision change.
+            // A group's timer is part of the group, which its messages keep up to date.
             if let Thread::Contact(_) = thread {
                 let version = data_message.expire_timer_version.unwrap_or(1);
                 store
@@ -5189,18 +5493,152 @@ mod tests {
             &candidates,
             &update,
             &params,
-            5,
+            &GroupBase {
+                revision: 4,
+                members: vec![me, removed, promoted],
+                banned: vec![],
+            },
         )
         .unwrap();
 
         assert_eq!(actions.version, 5);
         assert!(actions.add_members.is_empty());
         assert_eq!(actions.add_members_pending_profile_key.len(), 1);
+        assert!(actions.delete_members_banned.is_empty());
         assert_eq!(actions.delete_members.len(), 1);
+        assert_eq!(
+            actions.add_members_banned,
+            vec![operations
+                .build_add_banned_member_action(removed.into())
+                .unwrap()]
+        );
         assert_eq!(actions.modify_member_roles.len(), 1);
         assert_eq!(
             actions.modify_member_roles[0].role,
             i32::from(Role::Administrator)
+        );
+    }
+
+    fn banned(user_id: ServiceId, timestamp: u64) -> BannedMember {
+        BannedMember { user_id, timestamp }
+    }
+
+    #[test]
+    fn removing_a_member_bans_them_once_and_never_bans_us() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let already_banned = Aci::from(Uuid::from_u128(3));
+        let base = GroupBase {
+            revision: 4,
+            members: vec![],
+            banned: vec![banned(already_banned.into(), 0)],
+        };
+
+        let (to_ban, to_unban) = ban_changes(&base, me, &[], &[me, removed, already_banned]);
+
+        assert_eq!(to_ban, vec![ServiceId::from(removed)]);
+        assert!(to_unban.is_empty());
+    }
+
+    #[test]
+    fn a_member_already_gone_is_neither_removed_nor_banned() {
+        let operations = operations();
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let gone = Aci::from(Uuid::from_u128(3));
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+        let base = GroupBase {
+            revision: 4,
+            members: vec![me, removed],
+            banned: vec![],
+        };
+        let removing = |remove| {
+            group_members_actions::<std::io::Error>(
+                &operations,
+                me,
+                &[],
+                &GroupMembersUpdate {
+                    remove,
+                    ..Default::default()
+                },
+                &params,
+                &base,
+            )
+        };
+
+        let actions = removing(vec![removed, gone]).unwrap();
+        assert_eq!(
+            actions.delete_members,
+            vec![operations.build_remove_member_action(removed).unwrap()]
+        );
+        assert_eq!(actions.add_members_banned.len(), 1);
+
+        assert!(matches!(
+            removing(vec![gone]),
+            Err(Error::EmptyGroupMembersUpdate)
+        ));
+    }
+
+    #[test]
+    fn a_ban_that_does_not_fit_lifts_the_oldest() {
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = Aci::from(Uuid::from_u128(2));
+        let id = |n: usize| ServiceId::from(Aci::from(Uuid::from_u128(n as u128 + 10)));
+        // Newest first, so the order they come in isn't what picks the oldest.
+        let mut base = GroupBase {
+            revision: 4,
+            members: vec![],
+            banned: (0..MAX_BANNED_MEMBERS)
+                .rev()
+                .map(|n| banned(id(n), n as u64))
+                .collect(),
+        };
+
+        let (to_ban, to_unban) = ban_changes(&base, me, &[], &[removed]);
+        assert_eq!(to_ban, vec![ServiceId::from(removed)]);
+        assert_eq!(to_unban, vec![id(0)]);
+
+        base.banned.pop();
+        let (_, to_unban) = ban_changes(&base, me, &[], &[removed]);
+        assert!(to_unban.is_empty());
+    }
+
+    #[test]
+    fn adding_a_banned_member_lifts_only_their_ban() {
+        let operations = operations();
+        let me = Aci::from(Uuid::from_u128(1));
+        let removed = ServiceId::from(Aci::from(Uuid::from_u128(2)));
+        let newcomer = ServiceId::from(Aci::from(Uuid::from_u128(3)));
+        let still_banned = ServiceId::from(Aci::from(Uuid::from_u128(4)));
+        let base = GroupBase {
+            revision: 4,
+            members: vec![me],
+            banned: vec![banned(removed, 0), banned(still_banned, 0)],
+        };
+        let candidates = [removed, newcomer].map(|service_id| GroupMemberCandidate {
+            service_id,
+            credential: None,
+        });
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+
+        let actions = group_members_actions::<std::io::Error>(
+            &operations,
+            me,
+            &candidates,
+            &GroupMembersUpdate::default(),
+            &params,
+            &base,
+        )
+        .unwrap();
+        assert_eq!(actions.version, 5);
+        assert_eq!(actions.add_members_pending_profile_key.len(), 2);
+        assert_eq!(
+            actions.delete_members_banned,
+            vec![operations
+                .build_delete_banned_member_action(removed)
+                .unwrap()]
         );
     }
 
@@ -5664,31 +6102,73 @@ mod tests {
                 timestamp: 0,
             }];
             let own = ServiceId::from(own);
+            let change = ContentBody::DataMessage(DataMessage {
+                group_v2: Some(GroupContextV2 {
+                    master_key: Some(GROUP.to_vec()),
+                    revision: Some(6),
+                    group_change: Some(vec![]),
+                }),
+                ..Default::default()
+            });
 
             assert_eq!(
-                group_recipients(&group, own, false),
+                group_recipients(&group, own, None),
                 vec![ServiceId::from(member_aci)]
             );
             assert_eq!(
-                group_recipients(&group, own, true),
+                group_recipients(&group, own, signed_group_change(&change)),
                 vec![
                     ServiceId::from(member_aci),
                     ServiceId::from(Aci::from(invitee))
                 ]
             );
+            assert!(
+                signed_group_change(&ContentBody::DataMessage(DataMessage::default())).is_none()
+            );
+        }
 
-            let change = ContentBody::DataMessage(DataMessage {
-                group_v2: Some(GroupContextV2 {
-                    master_key: Some(GROUP.to_vec()),
-                    revision: Some(6),
-                    group_change: Some(vec![1]),
-                }),
+        #[test]
+        fn a_group_change_reaches_everyone_it_removes_once() {
+            let [me, member_aci, removed, asked, readded] =
+                [1, 2, 3, 4, 5].map(|id| Aci::from(Uuid::from_u128(id)));
+            let invitee = ServiceId::from(Aci::from(Uuid::from_u128(6)));
+            let group = group_with(
+                [me, member_aci, readded]
+                    .map(|aci| member(aci, Role::Default))
+                    .to_vec(),
+            );
+            let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
+                GroupMasterKey::new(GROUP),
+            ));
+            let actions = group_change::Actions {
+                delete_members: [me, removed, readded]
+                    .map(|aci| operations.build_remove_member_action(aci).unwrap())
+                    .to_vec(),
+                delete_members_pending_profile_key: vec![operations
+                    .build_remove_pending_member_action(invitee)
+                    .unwrap()],
+                delete_members_pending_admin_approval: vec![operations
+                    .build_remove_requesting_member_action(asked)
+                    .unwrap()],
                 ..Default::default()
-            });
-            assert!(carries_group_change(&change));
-            assert!(!carries_group_change(&ContentBody::DataMessage(
-                DataMessage::default()
-            )));
+            };
+            let change = GroupContextV2 {
+                master_key: Some(GROUP.to_vec()),
+                revision: Some(6),
+                group_change: Some(
+                    operations
+                        .encrypt_group_change(me, actions)
+                        .unwrap()
+                        .encode_to_vec(),
+                ),
+            };
+
+            let recipients = group_recipients(&group, me.into(), Some(&change));
+            assert_eq!(recipients.len(), 5);
+            for id in [member_aci, readded, removed, asked].map(ServiceId::from) {
+                assert!(recipients.contains(&id));
+            }
+            assert!(recipients.contains(&invitee));
         }
 
         #[test]

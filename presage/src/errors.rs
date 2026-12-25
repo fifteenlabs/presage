@@ -98,6 +98,9 @@ pub enum Error<S: std::error::Error> {
     AttachmentCipherError(#[from] libsignal_service::attachment_cipher::AttachmentCipherError),
     #[error("failed to upload attachment: {0}")]
     AttachmentUploadError(#[from] libsignal_service::sender::AttachmentUploadError),
+    /// The group isn't loaded, and loading it has to wait for these messages.
+    #[error("the messages that arrived offline are still being read")]
+    QueueNotRead,
     #[error("unknown group")]
     UnknownGroup,
     #[error("group update carries no change")]
