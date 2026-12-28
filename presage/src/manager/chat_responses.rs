@@ -287,15 +287,15 @@ async fn apply_list<S: Store>(
     list: &Blocked,
     own_aci: Aci,
 ) -> Result<ChatNotices, S::ContentsStoreError> {
-    let Some(acis) = listed_acis(list) else {
-        warn!("ignoring a blocked list with a malformed ACI");
+    let Some(listed) = Listed::read(list) else {
+        warn!("ignoring a blocked list with a malformed entry");
         return Ok(Vec::new());
     };
     let contacts = store.contacts().await?.collect::<Result<Vec<_>, _>>()?;
     let groups = store.groups().await?.collect::<Result<Vec<_>, _>>()?;
 
     let mut notices = Vec::new();
-    for (uuid, blocked) in changed_contacts(contacts, acis, &list.numbers, own_aci) {
+    for (uuid, blocked) in changed_contacts(contacts, listed.acis, &listed.numbers, own_aci) {
         let aci = Aci::from(uuid);
         match change_contact(store, aci, |now| now.after_list(blocked)).await {
             Ok(()) => notices.push((aci, ChatNotice::from_blocked(blocked))),
@@ -303,7 +303,7 @@ async fn apply_list<S: Store>(
         }
     }
     for (master_key, group) in groups {
-        let blocked = list.group_ids.contains(&group_id(master_key));
+        let blocked = listed.group_ids.contains(&group_id(master_key));
         if group.blocked != blocked {
             let change = |now: Standing| now.after_list(blocked);
             if let Err(error) = change_group(store, progress, master_key, change).await {
@@ -314,14 +314,57 @@ async fn apply_list<S: Store>(
     Ok(notices)
 }
 
-fn listed_acis(list: &Blocked) -> Option<HashSet<Uuid>> {
-    if list.acis_binary.is_empty() {
-        list.acis.iter().map(|aci| aci.parse().ok()).collect()
-    } else {
-        list.acis_binary
-            .iter()
-            .map(|aci| Uuid::from_slice(aci).ok())
-            .collect()
+/// Who a `Blocked` list names.
+#[derive(Debug, PartialEq, Eq)]
+struct Listed {
+    acis: HashSet<Uuid>,
+    numbers: Vec<String>,
+    group_ids: Vec<Vec<u8>>,
+}
+
+impl Listed {
+    /// `None` when an entry can't be read: the list unblocks whatever it leaves
+    /// out. As in Signal-Desktop, the deprecated fields count only when none of
+    /// their replacements is filled in.
+    fn read(list: &Blocked) -> Option<Self> {
+        let dated = !(list.blocked_e164s.is_empty()
+            && list.blocked_acis.is_empty()
+            && list.blocked_groups.is_empty());
+        if dated {
+            return Some(Self {
+                acis: list
+                    .blocked_acis
+                    .iter()
+                    .map(|item| Uuid::from_slice(item.aci_binary()).ok())
+                    .collect::<Option<_>>()?,
+                numbers: list
+                    .blocked_e164s
+                    .iter()
+                    .map(|item| item.e164.clone())
+                    .collect::<Option<_>>()?,
+                group_ids: list
+                    .blocked_groups
+                    .iter()
+                    .map(|item| item.group_id.clone())
+                    .collect::<Option<_>>()?,
+            });
+        }
+        let acis = if list.acis_binary.is_empty() {
+            list.acis
+                .iter()
+                .map(|aci| aci.parse().ok())
+                .collect::<Option<_>>()
+        } else {
+            list.acis_binary
+                .iter()
+                .map(|aci| Uuid::from_slice(aci).ok())
+                .collect()
+        };
+        Some(Self {
+            acis: acis?,
+            numbers: list.numbers.clone(),
+            group_ids: list.group_ids.clone(),
+        })
     }
 }
 
@@ -362,7 +405,11 @@ pub(super) fn group_id(master_key: GroupMasterKeyBytes) -> Vec<u8> {
 mod tests {
     use libsignal_service::{
         prelude::ProtobufMessage,
-        proto::{storage_record::Record, ContactRecord, StorageRecord},
+        proto::{
+            storage_record::Record,
+            sync_message::blocked::{BlockedAci, BlockedE164, BlockedGroup},
+            ContactRecord, StorageRecord,
+        },
     };
 
     use chrono::TimeDelta;
@@ -527,23 +574,97 @@ mod tests {
     }
 
     #[test]
-    fn acis_are_read_in_either_form_and_never_partly() {
+    fn a_list_is_read_from_the_plain_or_the_dated_fields() {
         let uuid = Uuid::from_u128(1);
+        let number = "+14155550123".to_owned();
+        let group = vec![7; 32];
         let text = Blocked {
             acis: vec![uuid.to_string()],
+            numbers: vec![number.clone()],
+            group_ids: vec![group.clone()],
             ..Default::default()
         };
         let binary = Blocked {
+            acis: Vec::new(),
             acis_binary: vec![uuid.as_bytes().to_vec()],
+            ..text.clone()
+        };
+        let dated = Blocked {
+            blocked_acis: vec![BlockedAci {
+                aci_binary: Some(uuid.as_bytes().to_vec()),
+                timestamp: Some(5),
+            }],
+            blocked_e164s: vec![BlockedE164 {
+                e164: Some(number.clone()),
+                timestamp: Some(5),
+            }],
+            blocked_groups: vec![BlockedGroup {
+                group_id: Some(group.clone()),
+                timestamp: None,
+            }],
             ..Default::default()
         };
-        assert_eq!(listed_acis(&text), Some([uuid].into()));
-        assert_eq!(listed_acis(&binary), Some([uuid].into()));
+        let both = Blocked {
+            acis: vec![Uuid::from_u128(2).to_string()],
+            ..dated.clone()
+        };
+        for list in [text, binary, dated, both] {
+            assert_eq!(
+                Listed::read(&list),
+                Some(Listed {
+                    acis: [uuid].into(),
+                    numbers: vec![number.clone()],
+                    group_ids: vec![group.clone()],
+                }),
+                "{list:?}"
+            );
+        }
+    }
 
-        let malformed = Blocked {
-            acis_binary: vec![uuid.as_bytes().to_vec(), vec![1]],
+    #[test]
+    fn a_list_naming_only_a_group_keeps_the_dated_fields() {
+        let list = Blocked {
+            blocked_groups: vec![BlockedGroup {
+                group_id: Some(vec![7; 32]),
+                timestamp: Some(5),
+            }],
             ..Default::default()
         };
-        assert_eq!(listed_acis(&malformed), None);
+        assert_eq!(Listed::read(&list).unwrap().group_ids, [vec![7; 32]]);
+    }
+
+    #[test]
+    fn a_list_with_an_unreadable_entry_is_not_read_at_all() {
+        let good = Uuid::from_u128(1).as_bytes().to_vec();
+        let plain = Blocked {
+            acis_binary: vec![good.clone(), vec![1]],
+            ..Default::default()
+        };
+        let dated = |aci_binary| Blocked {
+            blocked_acis: [Some(good.clone()), aci_binary]
+                .map(|aci_binary| BlockedAci {
+                    aci_binary,
+                    timestamp: None,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let no_number = Blocked {
+            blocked_e164s: vec![BlockedE164::default()],
+            ..Default::default()
+        };
+        let no_group = Blocked {
+            blocked_groups: vec![BlockedGroup::default()],
+            ..Default::default()
+        };
+        for list in [
+            plain,
+            dated(Some(vec![1])),
+            dated(None),
+            no_number,
+            no_group,
+        ] {
+            assert_eq!(Listed::read(&list), None, "{list:?}");
+        }
     }
 }
