@@ -979,7 +979,7 @@ impl<S: Store> Manager<S, Registered> {
             return Err(Error::LastAdminMustPromote);
         }
 
-        let (context, _) = self
+        let applied = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
@@ -995,11 +995,33 @@ impl<S: Store> Manager<S, Registered> {
                     )
                 },
             )
-            .await?;
+            .await;
+        let context = match applied {
+            Ok((context, _)) => Some(context),
+            Err(Error::ServiceError(ServiceError::Unauthorized | ServiceError::NotFoundError))
+                if matches!(
+                    fetch_newest_group::<S::Error>(
+                        &mut groups_manager,
+                        *master_key_bytes,
+                        None,
+                        self_aci
+                    )
+                    .await?,
+                    Newest::Refused(_)
+                ) =>
+            {
+                debug!("already out of the group, unknown to our copy of it");
+                None
+            }
+            Err(error) => return Err(error),
+        };
 
         // Read again: a conflict brings the copy up.
         let mut left = self.stored_group(master_key_bytes).await?;
-        left.mark_left(self_aci, promote_to_admin, context.revision);
+        match &context {
+            Some(context) => left.mark_left(self_aci, promote_to_admin, context.revision),
+            None => left.mark_denied(self_aci),
+        }
         if let Some(invitation) = invitation {
             left.pending_members
                 .retain(|pending| pending.service_id() != invitation);
@@ -1007,6 +1029,9 @@ impl<S: Store> Manager<S, Registered> {
         save_left(&self.store, &progress, *master_key_bytes, left).await?;
         drop(moving);
 
+        let Some(context) = context else {
+            return Ok(None);
+        };
         if matches!(invitation, Some(ServiceId::Pni(_))) {
             self.send_best_effort_sync(sent_group_change(context, started), "declined invitation")
                 .await;
