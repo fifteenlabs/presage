@@ -1,6 +1,7 @@
 use libsignal_service::{
     prelude::{Content, Uuid},
     protocol::{CiphertextMessageType, DeviceId, ServiceId},
+    zkgroup::GroupMasterKeyBytes,
 };
 
 use crate::manager::ChatNotices;
@@ -46,11 +47,13 @@ pub enum Received {
     /// resend to them, never to ask them to resend to us.
     PeerDecryptionError { sender: ServiceId },
 
-    /// Another of our devices blocked, unblocked, accepted or reported someone.
+    /// Another of our devices blocked, unblocked, accepted or reported someone, or
+    /// blocked or unblocked `groups`.
     /// `at` is when they did it, which can be long ago if we were offline.
     ChatNotices {
         at: chrono::DateTime<chrono::Utc>,
         notices: ChatNotices,
+        groups: Vec<(GroupMasterKeyBytes, bool)>,
     },
 
     /// Incoming decrypted message with metadata and content

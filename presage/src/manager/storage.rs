@@ -40,9 +40,10 @@ use crate::model::groups::Group;
 use crate::storage_record::{
     account_profile_key, chat_folder_unknown_fields, contact_archived, contact_blocked,
     contact_muted_until, contact_whitelisted, encode_chat_folder_record, group_archived,
-    group_muted_until, set_account_note_to_self_archived, set_account_pinned_conversations,
-    set_account_profile, set_contact_archived, set_contact_blocked, set_contact_muted_until,
-    set_contact_whitelisted, set_group_archived, set_group_muted_until, set_sticker_pack_state,
+    group_blocked, group_muted_until, group_whitelisted, set_account_note_to_self_archived,
+    set_account_pinned_conversations, set_account_profile, set_contact_archived,
+    set_contact_blocked, set_contact_muted_until, set_contact_whitelisted, set_group_archived,
+    set_group_blocked, set_group_muted_until, set_group_whitelisted, set_sticker_pack_state,
     sticker_pack_state, StorageRecordEditError,
 };
 use crate::store::{
@@ -779,6 +780,8 @@ impl<S: Store> Manager<S, Registered> {
                 .await?;
             return Ok(());
         };
+        // As for contacts: catching up can bring another device's change.
+        let owed = group_pending_publish_intent(&self.store, master_key, &group, true).await;
 
         match self
             .update_storage_record(&StorageRecordKey::GroupV2(master_key), |record| {
@@ -786,7 +789,7 @@ impl<S: Store> Manager<S, Registered> {
                 // reason as the contact path: the pending flag is per group, so
                 // a drain that fixed only one could clear a flag another still
                 // needs.
-                let diff = GroupPendingPublish::diff(record, &group)?;
+                let diff = GroupPendingPublish::diff(record, &group)?.only(owed);
                 diff.any().then(|| diff.apply(record, &group)).transpose()
             })
             .await
@@ -1354,8 +1357,8 @@ impl PendingPublish {
 /// the locally-derived fields (title, members, revision, avatar, timer) are not
 /// in the record at all and are simply left alone.
 ///
-/// `pending` is the same exception it is for contacts. A group whose local mute
-/// or archive has not reached the storage service must keep it: the record we
+/// `pending` is the same exception it is for contacts. A group whose local block,
+/// mute or archive has not reached the storage service must keep it: the record we
 /// are merging *from* is the one we are about to overwrite, and
 /// `update_storage_record` calls `sync_storage_service` whenever it finds itself
 /// behind — so the publish path triggers the very sync that would revert it.
@@ -1364,9 +1367,18 @@ pub(super) fn merge_group_from_snapshot(
     remote: &libsignal_service::proto::GroupV2Record,
     pending: GroupPendingPublish,
 ) {
-    let GroupPendingPublish { muted, archived } = pending;
-    existing.blocked = remote.blocked;
-    existing.whitelisted = remote.whitelisted;
+    let GroupPendingPublish {
+        blocked,
+        whitelisted,
+        muted,
+        archived,
+    } = pending;
+    if !blocked {
+        existing.set_blocked(remote.blocked);
+    }
+    if !whitelisted {
+        existing.whitelisted = remote.whitelisted;
+    }
     if !archived {
         existing.archived = remote.archived;
     }
@@ -1390,20 +1402,34 @@ pub(super) fn merge_group_from_snapshot(
 /// the compiler points at both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct GroupPendingPublish {
+    pub blocked: bool,
+    pub whitelisted: bool,
     pub muted: bool,
     pub archived: bool,
 }
 
 impl GroupPendingPublish {
     const ALL: Self = Self {
+        blocked: true,
+        whitelisted: true,
         muted: true,
         archived: true,
     };
+
+    /// See [`PendingPublish::without_record`].
+    fn without_record(local: &Group) -> Self {
+        Self {
+            whitelisted: local.whitelisted || local.blocked,
+            ..Self::ALL
+        }
+    }
 
     /// The publishable fields on which `local` disagrees with the published
     /// record bytes.
     fn diff(record: &[u8], local: &Group) -> Result<Self, StorageRecordEditError> {
         Ok(Self {
+            blocked: group_blocked(record)? != local.blocked,
+            whitelisted: group_whitelisted(record)? != local.whitelisted,
             muted: group_muted_until(record)? != local.muted_until_timestamp,
             archived: group_archived(record)? != local.archived,
         })
@@ -1412,8 +1438,19 @@ impl GroupPendingPublish {
     /// The publishable fields on which two group rows disagree.
     fn between(a: &Group, b: &Group) -> Self {
         Self {
+            blocked: a.blocked != b.blocked,
+            whitelisted: a.whitelisted != b.whitelisted,
             muted: a.muted_until_timestamp != b.muted_until_timestamp,
             archived: a.archived != b.archived,
+        }
+    }
+
+    fn only(self, owed: Self) -> Self {
+        Self {
+            blocked: self.blocked && owed.blocked,
+            whitelisted: self.whitelisted && owed.whitelisted,
+            muted: self.muted && owed.muted,
+            archived: self.archived && owed.archived,
         }
     }
 
@@ -1423,8 +1460,19 @@ impl GroupPendingPublish {
 
     /// `record` with every pending field set to `local`'s value.
     fn apply(self, record: &[u8], local: &Group) -> Result<Vec<u8>, StorageRecordEditError> {
-        let Self { muted, archived } = self;
+        let Self {
+            blocked,
+            whitelisted,
+            muted,
+            archived,
+        } = self;
         let mut edited = record.to_vec();
+        if blocked {
+            edited = set_group_blocked(&edited, local.blocked)?;
+        }
+        if whitelisted {
+            edited = set_group_whitelisted(&edited, local.whitelisted)?;
+        }
         if muted {
             edited = set_group_muted_until(&edited, local.muted_until_timestamp)?;
         }
@@ -1623,10 +1671,9 @@ pub(super) async fn group_pending_publish_intent<S: Store>(
         return GroupPendingPublish::default();
     }
     match store.group_storage_identity(master_key).await {
-        Ok(Some(identity)) => {
-            GroupPendingPublish::diff(&identity.record, local).unwrap_or(GroupPendingPublish::ALL)
-        }
-        _ => GroupPendingPublish::ALL,
+        Ok(Some(identity)) => GroupPendingPublish::diff(&identity.record, local)
+            .unwrap_or_else(|_| GroupPendingPublish::without_record(local)),
+        _ => GroupPendingPublish::without_record(local),
     }
 }
 
@@ -2521,6 +2568,38 @@ mod tests {
     }
 
     #[test]
+    fn publishing_a_mute_keeps_a_block_another_device_just_made() {
+        let record = |blocked| {
+            StorageRecord {
+                record: Some(libsignal_service::proto::storage_record::Record::GroupV2(
+                    libsignal_service::proto::GroupV2Record {
+                        blocked,
+                        whitelisted: !blocked,
+                        ..Default::default()
+                    },
+                )),
+            }
+            .encode_to_vec()
+        };
+        let local = Group {
+            whitelisted: true,
+            muted_until_timestamp: 7,
+            ..Default::default()
+        };
+        let owed = GroupPendingPublish::diff(&record(false), &local).unwrap();
+
+        let newer = record(true);
+        let published = GroupPendingPublish::diff(&newer, &local)
+            .unwrap()
+            .only(owed)
+            .apply(&newer, &local)
+            .unwrap();
+        assert!(group_blocked(&published).unwrap());
+        assert!(!group_whitelisted(&published).unwrap());
+        assert_eq!(group_muted_until(&published).unwrap(), 7);
+    }
+
+    #[test]
     fn profile_sharing_nobody_chose_is_not_published() {
         let owes = |blocked, whitelisted| {
             let mut local = stored_contact();
@@ -2718,6 +2797,42 @@ mod tests {
         );
     }
 
+    /// Blocking takes profile sharing away, so both survive the older record.
+    #[test]
+    fn a_pending_group_block_survives_but_takes_a_remote_mute() {
+        let mut local = local_group();
+        local.blocked = true;
+        local.whitelisted = false;
+
+        let mut remote = empty_group_record();
+        remote.whitelisted = true;
+        remote.muted_until_timestamp = i64::MAX as u64;
+        let record = encoded_group_record(remote.clone());
+        let pending = GroupPendingPublish {
+            muted: false,
+            ..GroupPendingPublish::diff(&record, &local).unwrap()
+        };
+        merge_group_from_snapshot(&mut local, &remote, pending);
+
+        assert!(local.blocked && !local.whitelisted);
+        assert_eq!(local.muted_until_timestamp, i64::MAX as u64);
+    }
+
+    #[test]
+    fn a_group_without_a_record_owes_sharing_only_when_chosen() {
+        let owes = |blocked, whitelisted| {
+            let local = Group {
+                blocked,
+                whitelisted,
+                ..Default::default()
+            };
+            GroupPendingPublish::without_record(&local).whitelisted
+        };
+        assert!(!owes(false, false));
+        assert!(owes(true, false));
+        assert!(owes(false, true));
+    }
+
     /// The locally-derived fields are not in the record at all, so a merge must
     /// leave them alone rather than zeroing them.
     #[test]
@@ -2750,6 +2865,7 @@ mod tests {
             ..empty_group_record()
         });
         let mut local = local_group();
+        local.blocked = true;
         local.muted_until_timestamp = i64::MAX as u64;
 
         assert_eq!(
@@ -2757,6 +2873,8 @@ mod tests {
             GroupPendingPublish::ALL
         );
 
+        local.blocked = false;
+        local.whitelisted = false;
         local.muted_until_timestamp = 0;
         local.archived = true;
         assert_eq!(
@@ -2771,6 +2889,7 @@ mod tests {
     fn applying_a_group_diff_leaves_nothing_pending() {
         let record = encoded_group_record(empty_group_record());
         let mut local = local_group();
+        local.blocked = true;
         local.muted_until_timestamp = i64::MAX as u64;
         local.archived = true;
 

@@ -71,10 +71,18 @@ const CONTACT_RECORD_WHITELISTED: u32 = 10;
 const CONTACT_RECORD_ARCHIVED: u32 = 11;
 /// `ContactRecord.mutedUntilTimestamp`.
 const CONTACT_RECORD_MUTED_UNTIL: u32 = 13;
+/// `ContactRecord.blockedAtTimestamp`, newer than the proto we compile against.
+const CONTACT_RECORD_BLOCKED_AT: u32 = 27;
+/// `GroupV2Record.blocked`.
+const GROUP_V2_RECORD_BLOCKED: u32 = 2;
+/// `GroupV2Record.whitelisted`.
+const GROUP_V2_RECORD_WHITELISTED: u32 = 3;
 /// `GroupV2Record.archived`.
 const GROUP_V2_RECORD_ARCHIVED: u32 = 4;
 /// `GroupV2Record.mutedUntilTimestamp`.
 const GROUP_V2_RECORD_MUTED_UNTIL: u32 = 6;
+/// `GroupV2Record.blockedAtTimestamp`, newer than the proto we compile against.
+const GROUP_V2_RECORD_BLOCKED_AT: u32 = 13;
 /// `StickerPackRecord.packKey`.
 const STICKER_PACK_RECORD_KEY: u32 = 2;
 /// `StickerPackRecord.position`.
@@ -350,6 +358,24 @@ fn set_bool_field(
     set_record_field(record, record_field, number, replacement.as_deref())
 }
 
+/// Set `blocked`, dropping the time of an earlier block when it changes. Without
+/// one the block time is unknown, which beats a wrong one.
+fn set_blocked_field(
+    record: &[u8],
+    record_field: u32,
+    number: u32,
+    blocked_at: u32,
+    blocked: bool,
+) -> Result<Vec<u8>, EditError> {
+    let changes = record_bool_field(record, record_field, number)? != blocked;
+    let edited = set_bool_field(record, record_field, number, blocked)?;
+    if changes {
+        set_record_field(&edited, record_field, blocked_at, None)
+    } else {
+        Ok(edited)
+    }
+}
+
 /// Read `ContactRecord.blocked` out of an encoded `StorageRecord`.
 pub fn contact_blocked(record: &[u8]) -> Result<bool, EditError> {
     record_bool_field(record, STORAGE_RECORD_CONTACT, CONTACT_RECORD_BLOCKED)
@@ -358,10 +384,11 @@ pub fn contact_blocked(record: &[u8]) -> Result<bool, EditError> {
 /// Set `ContactRecord.blocked` on an encoded `StorageRecord`. See
 /// [`set_bool_field`] for the unblock convention.
 pub fn set_contact_blocked(record: &[u8], blocked: bool) -> Result<Vec<u8>, EditError> {
-    set_bool_field(
+    set_blocked_field(
         record,
         STORAGE_RECORD_CONTACT,
         CONTACT_RECORD_BLOCKED,
+        CONTACT_RECORD_BLOCKED_AT,
         blocked,
     )
 }
@@ -397,6 +424,39 @@ pub fn set_contact_muted_until(record: &[u8], muted_until: u64) -> Result<Vec<u8
         STORAGE_RECORD_CONTACT,
         CONTACT_RECORD_MUTED_UNTIL,
         muted_until,
+    )
+}
+
+/// Read `GroupV2Record.blocked` out of an encoded `StorageRecord`.
+pub fn group_blocked(record: &[u8]) -> Result<bool, EditError> {
+    record_bool_field(record, STORAGE_RECORD_GROUP_V2, GROUP_V2_RECORD_BLOCKED)
+}
+
+/// Set `GroupV2Record.blocked` on an encoded `StorageRecord`. See
+/// [`set_bool_field`] for the unblock convention.
+pub fn set_group_blocked(record: &[u8], blocked: bool) -> Result<Vec<u8>, EditError> {
+    set_blocked_field(
+        record,
+        STORAGE_RECORD_GROUP_V2,
+        GROUP_V2_RECORD_BLOCKED,
+        GROUP_V2_RECORD_BLOCKED_AT,
+        blocked,
+    )
+}
+
+/// Read `GroupV2Record.whitelisted` out of an encoded `StorageRecord`.
+pub fn group_whitelisted(record: &[u8]) -> Result<bool, EditError> {
+    record_bool_field(record, STORAGE_RECORD_GROUP_V2, GROUP_V2_RECORD_WHITELISTED)
+}
+
+/// Set `GroupV2Record.whitelisted` on an encoded `StorageRecord`. See
+/// [`set_bool_field`] for the `false` convention.
+pub fn set_group_whitelisted(record: &[u8], whitelisted: bool) -> Result<Vec<u8>, EditError> {
+    set_bool_field(
+        record,
+        STORAGE_RECORD_GROUP_V2,
+        GROUP_V2_RECORD_WHITELISTED,
+        whitelisted,
     )
 }
 
@@ -854,6 +914,34 @@ mod tests {
             unblocked, record,
             "toggling must not accumulate bytes or reorder fields"
         );
+    }
+
+    #[test]
+    fn a_changed_block_forgets_when_the_last_one_was_made() {
+        for (record_field, blocked, blocked_at, set) in [
+            (
+                STORAGE_RECORD_CONTACT,
+                CONTACT_RECORD_BLOCKED,
+                CONTACT_RECORD_BLOCKED_AT,
+                set_contact_blocked as fn(&[u8], bool) -> Result<Vec<u8>, EditError>,
+            ),
+            (
+                STORAGE_RECORD_GROUP_V2,
+                GROUP_V2_RECORD_BLOCKED,
+                GROUP_V2_RECORD_BLOCKED_AT,
+                set_group_blocked,
+            ),
+        ] {
+            let mut payload = encode_varint_field(blocked, 1);
+            payload.extend_from_slice(&encode_varint_field(blocked_at, 1_700_000_000_000));
+            let record = encode_len_delimited(record_field, &payload);
+            let time = |record: &[u8]| record_varint_field(record, record_field, blocked_at);
+
+            assert_eq!(set(&record, true).unwrap(), record);
+            let unblocked = set(&record, false).unwrap();
+            assert_eq!(time(&unblocked).unwrap(), 0);
+            assert_eq!(time(&set(&unblocked, true).unwrap()).unwrap(), 0);
+        }
     }
 
     #[test]

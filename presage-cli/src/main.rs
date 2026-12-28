@@ -631,8 +631,15 @@ async fn receive<S: Store>(
                 }
             }
             Received::Contacts { .. } => println!("got contacts synchronization"),
-            Received::ChatNotices { at, notices } => {
-                println!("changed on another device at {at}: {notices:?}")
+            Received::ChatNotices {
+                at,
+                notices,
+                groups,
+            } => {
+                println!(
+                    "changed on another device at {at}: {notices:?} and {} groups",
+                    groups.len()
+                )
             }
             Received::Content(content) => {
                 process_incoming_message(
