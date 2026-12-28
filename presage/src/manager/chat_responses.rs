@@ -37,12 +37,12 @@ use crate::{
     store::Store,
 };
 
-/// Something another of our devices did to a one-to-one chat, to show in it.
+/// Something another of our devices did to a chat, to show in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatNotice {
     Blocked,
     Unblocked,
-    /// A message request was accepted from someone who wasn't blocked.
+    /// A message request was accepted in a chat that wasn't blocked.
     Accepted,
     ReportedSpam,
 }
@@ -59,11 +59,13 @@ impl ChatNotice {
 
 pub type ChatNotices = Vec<(Aci, ChatNotice)>;
 
+/// Never `ReportedSpam`.
+pub type GroupNotices = Vec<(GroupMasterKeyBytes, ChatNotice)>;
+
 #[derive(Debug, Default)]
 pub(super) struct ChatChanges {
     pub(super) notices: ChatNotices,
-    /// Groups that were blocked (`true`) or unblocked.
-    pub(super) groups: Vec<(GroupMasterKeyBytes, bool)>,
+    pub(super) groups: GroupNotices,
 }
 
 /// How long a message may have waited on the server and still change state.
@@ -237,15 +239,16 @@ async fn apply_response<S: Store>(
     let Some(master_key) = store.group_by_group_id(&group_id).await? else {
         return Ok(ChatChanges::default());
     };
-    let changed = change_group(store, progress, master_key, |now| {
-        respond(now, response.r#type(), queued).0
-    })
-    .await?;
+    let answer = |now| respond(now, response.r#type(), queued);
+    let changed = change_group(store, progress, master_key, |now| answer(now).0).await?;
     Ok(ChatChanges {
         notices: Vec::new(),
         groups: changed
-            .map(|blocked| (master_key, blocked))
+            .map(|(was, _)| answer(was).1)
+            .unwrap_or_default()
             .into_iter()
+            .filter(|notice| *notice != ChatNotice::ReportedSpam)
+            .map(|notice| (master_key, notice))
             .collect(),
     })
 }
@@ -283,13 +286,13 @@ async fn change_contact<S: Store>(
 /// Reads the group again once nothing else is moving it, so an older copy is
 /// never saved over a newer one. A change that does nothing doesn't wait for
 /// that: an edit can hold the receive loop up for as long as its requests take.
-/// Returns the block when it changed.
+/// Returns what the group was and what it became, when that differs.
 async fn change_group<S: Store>(
     store: &mut S,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     change: impl Fn(Standing) -> Standing,
-) -> Result<Option<bool>, S::ContentsStoreError> {
+) -> Result<Option<(Standing, Standing)>, S::ContentsStoreError> {
     let stays = store.group(master_key).await?.is_none_or(|group| {
         let now = Standing::of_group(&group);
         change(now) == now
@@ -318,7 +321,7 @@ async fn change_group<S: Store>(
             }
         }
     }
-    Ok((next.blocked != now.blocked).then_some(next.blocked))
+    Ok((next != now).then_some((now, next)))
 }
 
 async fn apply_list<S: Store>(
@@ -349,8 +352,10 @@ async fn apply_list<S: Store>(
         if group.blocked != blocked {
             let change = |now: Standing| now.after_list(blocked);
             match change_group(store, progress, master_key, change).await {
-                Ok(Some(blocked)) => changes.groups.push((master_key, blocked)),
-                Ok(None) => {}
+                Ok(Some((was, now))) if was.blocked != now.blocked => changes
+                    .groups
+                    .push((master_key, ChatNotice::from_blocked(now.blocked))),
+                Ok(_) => {}
                 Err(error) => warn!(%error, "could not apply a blocked list to a group"),
             }
         }
