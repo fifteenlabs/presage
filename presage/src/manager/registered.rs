@@ -35,7 +35,8 @@ use libsignal_service::{
         data_message::Delete,
         group_change, manifest_record, storage_record,
         sync_message::{
-            self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
+            self, message_request_response::Type as MessageRequestResponseType,
+            sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
         AttachmentPointer, DataMessage, EditMessage, GroupContextV2, GroupV2Record, NullMessage,
         StorageRecord, SyncMessage, Verified,
@@ -89,6 +90,7 @@ use crate::model::profile::{AvatarEdit, ProfileEdit};
 use crate::serde::serde_profile_key;
 // Imported by name because `storage_record` in this module already refers to
 // the protobuf module of the same name.
+use super::chat_responses::{apply_chat_response, group_id, respond, Standing};
 use super::storage::{
     contact_profile_key, is_sticker_pack_pointer, merge_contact_from_snapshot,
     pending_publish_intent,
@@ -1590,6 +1592,24 @@ impl<S: Store> Manager<S, Registered> {
                                         ));
                                     }
 
+                                    if let Some(notices) = apply_chat_response(
+                                        &mut state.store,
+                                        &state.queue_progress,
+                                        &content,
+                                        state.service_ids.aci(),
+                                    )
+                                    .await
+                                    {
+                                        if notices.is_empty() {
+                                            continue;
+                                        }
+                                        let at = content.metadata.client_timestamp;
+                                        return Some((
+                                            Received::ChatNotices { at, notices },
+                                            state,
+                                        ));
+                                    }
+
                                     if let ContentBody::SynchronizeMessage(SyncMessage {
                                         content: Some(SyncContent::Request(request)),
                                         ..
@@ -1603,7 +1623,7 @@ impl<S: Store> Manager<S, Registered> {
                                             // requester replaces its contacts, blocked list or
                                             // keys with the answer, and a linked device holds
                                             // only what the storage service and the primary
-                                            // gave it: its blocked list, for one, has no groups.
+                                            // gave it.
                                             t if state.registration_type
                                                 != RegistrationType::Primary =>
                                             {
@@ -1671,26 +1691,24 @@ impl<S: Store> Manager<S, Registered> {
                                                 });
                                             }
                                             RequestType::Blocked => {
-                                                let blocked =
-                                                    collect_blocked_contacts(&state.store).await;
-                                                let mut message_sender =
-                                                    state.message_sender.clone();
-                                                tokio::task::spawn_local(async move {
-                                                    let result = message_sender
-                                                        .send_sync_message(SyncMessage {
-                                                            content: Some(SyncContent::Blocked(
-                                                                blocked,
-                                                            )),
-                                                            ..SyncMessage::with_padding(
-                                                                &mut rand::rng(),
-                                                            )
-                                                        })
-                                                        .await;
+                                                match blocked_list(&state.store).await {
+                                                    Ok(blocked) => {
+                                                        let mut message_sender =
+                                                            state.message_sender.clone();
+                                                        tokio::task::spawn_local(async move {
+                                                            let result = message_sender
+                                                                .send_sync_message(blocked)
+                                                                .await;
 
-                                                    if let Err(error) = result {
-                                                        warn!(%error, "Error sending blocked contacts to other devices");
+                                                            if let Err(error) = result {
+                                                                warn!(%error, "Error sending the blocked list to other devices");
+                                                            }
+                                                        });
                                                     }
-                                                });
+                                                    Err(error) => {
+                                                        warn!(%error, "could not read the blocked list; not answering the request");
+                                                    }
+                                                }
                                             }
                                             t => {
                                                 info!(type = ?t, "Got sync request of currently unhandled type")
@@ -2215,10 +2233,17 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Block or unblock a recipient.
     ///
-    /// Persists the flag locally, marks the contact as owing the storage service
-    /// a write, and tells our own linked devices via a `Blocked` sync message. A
-    /// recipient not yet in the contact list is stored as a minimal blocked
-    /// record so the block still takes effect.
+    /// As on Signal-Desktop, blocking also stops sharing our profile with them
+    /// and unblocking accepts the chat, which shares it again.
+    ///
+    /// Persists the change locally and marks the contact as owing the storage
+    /// service a write. A recipient not yet in the contact list is stored as a
+    /// minimal record so the block still takes effect.
+    ///
+    /// Our other devices are told with a `MessageRequestResponse` about this one
+    /// chat, never with a `Blocked` list. That list replaces the receiver's whole
+    /// one, and Signal-Android ignores the GV2 ids in it, so even a complete list
+    /// unblocks every blocked group on an Android phone.
     ///
     /// Deliberately touches no manifest. Publishing is
     /// [`push_pending_contact_records`](Self::push_pending_contact_records),
@@ -2235,17 +2260,38 @@ impl<S: Store> Manager<S, Registered> {
         service_id: ServiceId,
         blocked: bool,
     ) -> Result<(), Error<S::Error>> {
-        self.edit_contact_for_publish(&service_id, |contact| contact.blocked = blocked)
-            .await?;
-        // The block is in effect once it is stored, and the storage service
-        // carries it to our other devices. The `Blocked` sync only gets it there
-        // sooner, as Signal-Android's separate MultiDeviceBlockedUpdateJob does,
-        // so its failure must not report a block that already applies as failed:
-        // a caller undoing it would leave the store and its own view disagreeing.
-        if let Err(error) = self.send_blocked_sync().await {
-            warn!(%error, "could not send the blocked-list sync; the storage service will carry the change");
-        }
+        let response = if blocked {
+            MessageRequestResponseType::Block
+        } else {
+            MessageRequestResponseType::Accept
+        };
+        self.respond_to_chat(service_id, response).await
+    }
+
+    async fn respond_to_chat(
+        &mut self,
+        service_id: ServiceId,
+        response: MessageRequestResponseType,
+    ) -> Result<(), Error<S::Error>> {
+        self.edit_contact_for_publish(&service_id, |contact| {
+            let (next, _) = respond(Standing::of(contact), response, false);
+            next.apply_to(contact);
+        })
+        .await?;
+        self.sync_chat_response(service_id, response).await;
         Ok(())
+    }
+
+    /// The message names the chat by ACI, so nothing is sent for a PNI.
+    async fn sync_chat_response(
+        &mut self,
+        service_id: ServiceId,
+        response: MessageRequestResponseType,
+    ) {
+        if let ServiceId::Aci(aci) = service_id {
+            self.send_best_effort_sync(message_request_response(aci, response), response)
+                .await;
+        }
     }
 
     /// Set a chat's mute expiry (ms since epoch; `0` unmutes, `i64::MAX` is
@@ -2254,10 +2300,9 @@ impl<S: Store> Manager<S, Registered> {
     /// Same shape as [`set_blocked`](Self::set_blocked) — the local write and
     /// the storage-sync mark are one step, publishing is
     /// [`push_pending_contact_records`](Self::push_pending_contact_records) or
-    /// [`push_pending_group_records`](Self::push_pending_group_records) — minus
-    /// its sync message: Signal has no mute sync message, the storage service is
-    /// the only cross-device channel, and every successful manifest write already
-    /// nudges the other devices via `FetchLatest`.
+    /// [`push_pending_group_records`](Self::push_pending_group_records). The
+    /// storage service is the only cross-device channel, and every successful
+    /// manifest write already nudges the other devices via `FetchLatest`.
     pub async fn set_muted_until(
         &mut self,
         thread: &Thread,
@@ -2431,61 +2476,32 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
-    /// Broadcast the current blocked list to our own linked devices.
-    ///
-    /// Skipped when there are none: the message is addressed to our own ACI and
-    /// fans out to every device but this one, so with no others it encrypts and
-    /// sends a full blocked list to nobody. Signal-Desktop guards the same way
-    /// (`doWeHaveOtherDevices()` in `syncMessageRequestResponse`) and treats the
-    /// sync message as an optimisation over the storage service, never as the
-    /// channel that carries the change.
-    ///
-    /// The guard reads *sessions* rather than the account's device list, which
-    /// presage does not track. A linked device we have never established a
-    /// session with would be missed here — it still learns of the block from the
-    /// storage manifest, just without the immediate nudge.
-    async fn send_blocked_sync(&mut self) -> Result<(), Error<S::Error>> {
-        use libsignal_service::session_store::SessionStoreExt;
-        let own_aci = self.state.data.service_ids.aci();
-        let other_devices = self
-            .store
-            .aci_protocol_store()
-            .get_sub_device_sessions(&ServiceId::Aci(own_aci))
-            .await
-            .unwrap_or_default();
-        if other_devices.is_empty() {
-            debug!("no linked devices, skipping the blocked-list sync message");
-            return Ok(());
-        }
-
-        let blocked = collect_blocked_contacts(&self.store).await;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis() as u64;
-        let sync_message = SyncMessage {
-            content: Some(SyncContent::Blocked(blocked)),
-            ..SyncMessage::with_padding(&mut rand::rng())
-        };
-        self.send_message(self.state.data.service_ids.aci(), sync_message, timestamp)
-            .await?;
-
-        Ok(())
-    }
-
     /// Report a received message as spam to the Signal servers. `server_guid`
     /// identifies the offending message and `token` is its `report_spam_token`
     /// from the envelope, if any (see [`Metadata`]).
+    ///
+    /// With `also_block` the sender is then blocked as by
+    /// [`set_blocked`](Self::set_blocked); without it the chat keeps its state,
+    /// as on Signal-Desktop. Either way our other devices show the report, best
+    /// effort, as no storage record carries one.
     pub async fn report_spam(
-        &self,
+        &mut self,
         sender: ServiceId,
         server_guid: Uuid,
         token: Option<Vec<u8>>,
+        also_block: bool,
     ) -> Result<(), Error<S::Error>> {
         self.identified_push_service()
             .report_spam(&sender, server_guid, token)
             .await?;
-        Ok(())
+        if also_block {
+            self.respond_to_chat(sender, MessageRequestResponseType::BlockAndSpam)
+                .await
+        } else {
+            self.sync_chat_response(sender, MessageRequestResponseType::Spam)
+                .await;
+            Ok(())
+        }
     }
 
     /// Uploads one attachment prior to linking them in a message.
@@ -3992,36 +4008,48 @@ fn session_retry_context(envelope: &libsignal_service::proto::Envelope) -> Optio
     })
 }
 
-/// Build the `Blocked` sync payload from locally-stored blocked contacts.
+fn message_request_response(
+    aci: Aci,
+    response: MessageRequestResponseType,
+) -> sync_message::MessageRequestResponse {
+    let uuid = Uuid::from(aci);
+    sync_message::MessageRequestResponse {
+        thread_aci: Some(uuid.to_string()),
+        thread_aci_binary: Some(uuid.into_bytes().to_vec()),
+        group_id: None,
+        r#type: Some(response.into()),
+    }
+}
+
+/// Everything blocked, as a `Blocked` sync message.
 ///
-/// Group blocking is deferred (this covers 1:1 contacts), so `group_ids` is
-/// always empty. Blocking is keyed by ACI; `numbers` is left empty as modern
-/// Signal identifies blocked recipients by service id. Store-read errors are
-/// logged and treated as "nothing blocked" rather than propagated.
-async fn collect_blocked_contacts<S: Store>(
-    store: &S,
-) -> libsignal_service::content::sync_message::Blocked {
-    let mut acis = Vec::new();
-    let mut acis_binary = Vec::new();
-    match store.contacts().await {
-        Ok(iter) => {
-            for contact in iter.flatten() {
-                if contact.blocked {
-                    acis.push(contact.uuid.to_string());
-                    acis_binary.push(contact.uuid.as_bytes().to_vec());
-                }
-            }
-        }
-        Err(error) => {
-            warn!(%error, "failed to read contacts while building blocked list");
+/// The receiver unblocks whatever the list leaves out, so any row that cannot
+/// be read fails the whole list.
+async fn blocked_list<S: Store>(store: &S) -> Result<sync_message::Blocked, S::ContentsStoreError> {
+    build_blocked_list(store.contacts().await?, store.groups().await?)
+}
+
+fn build_blocked_list<E>(
+    contacts: impl Iterator<Item = Result<Contact, E>>,
+    groups: impl Iterator<Item = Result<(GroupMasterKeyBytes, Group), E>>,
+) -> Result<sync_message::Blocked, E> {
+    let mut list = sync_message::Blocked::default();
+    for contact in contacts {
+        let contact = contact?;
+        if contact.blocked {
+            list.numbers
+                .extend(contact.phone_number.map(|number| number.to_string()));
+            list.acis.push(contact.uuid.to_string());
+            list.acis_binary.push(contact.uuid.as_bytes().to_vec());
         }
     }
-    libsignal_service::content::sync_message::Blocked {
-        numbers: Vec::new(),
-        acis,
-        acis_binary,
-        group_ids: Vec::new(),
+    for group in groups {
+        let (master_key, group) = group?;
+        if group.blocked {
+            list.group_ids.push(group_id(master_key));
+        }
     }
+    Ok(list)
 }
 
 const ATTACHMENT_DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
@@ -4655,9 +4683,7 @@ fn stamp_group_context(body: &mut ContentBody, master_key: &GroupMasterKeyBytes,
         }
         ContentBody::StoryMessage(story) => story.group = Some(context()),
         ContentBody::TypingMessage(typing) => {
-            let params =
-                GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key));
-            typing.group_id = Some(params.get_group_identifier().to_vec());
+            typing.group_id = Some(group_id(*master_key));
         }
         _ => {}
     }
@@ -6215,6 +6241,70 @@ mod tests {
                 }),
                 ..Default::default()
             })
+        }
+
+        fn contact(id: u128, blocked: bool) -> Contact {
+            Contact {
+                blocked,
+                ..Contact::minimal(Uuid::from_u128(id))
+            }
+        }
+
+        fn group(blocked: bool) -> Group {
+            Group {
+                blocked,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_block_names_only_its_own_chat() {
+            let uuid = Uuid::from_u128(1);
+            let message =
+                message_request_response(uuid.into(), MessageRequestResponseType::BlockAndSpam);
+            assert_eq!(message.r#type(), MessageRequestResponseType::BlockAndSpam);
+            assert_eq!(message.thread_aci, Some(uuid.to_string()));
+            assert_eq!(message.thread_aci_binary, Some(uuid.as_bytes().to_vec()));
+            assert_eq!(message.group_id, None);
+        }
+
+        #[test]
+        fn the_blocked_list_has_every_blocked_contact_and_group() {
+            let with_number = Contact {
+                phone_number: Some("+14155550123".parse().unwrap()),
+                ..contact(1, true)
+            };
+            let list = build_blocked_list::<()>(
+                [with_number, contact(2, true), contact(3, false)]
+                    .into_iter()
+                    .map(Ok),
+                [(GROUP, group(true)), ([8; 32], group(false))]
+                    .into_iter()
+                    .map(Ok),
+            )
+            .unwrap();
+
+            let blocked = [Uuid::from_u128(1), Uuid::from_u128(2)];
+            let group_id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(GROUP))
+                .get_group_identifier();
+            assert_eq!(list.numbers, ["+14155550123"]);
+            assert_eq!(list.acis, blocked.map(|aci| aci.to_string()));
+            assert_eq!(list.acis_binary, blocked.map(|aci| aci.as_bytes().to_vec()));
+            assert_eq!(list.group_ids, [group_id.to_vec()]);
+        }
+
+        #[test]
+        fn an_unreadable_row_fails_the_blocked_list() {
+            assert!(build_blocked_list(
+                [Ok(contact(1, true)), Err("contact")].into_iter(),
+                std::iter::empty(),
+            )
+            .is_err());
+            assert!(build_blocked_list(
+                [Ok(contact(1, true))].into_iter(),
+                [Err("group")].into_iter(),
+            )
+            .is_err());
         }
 
         #[test]

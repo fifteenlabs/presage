@@ -21,9 +21,7 @@ use libsignal_service::{
     master_key::StorageServiceKey,
     prelude::{ProfileKey, ProtobufMessage, Uuid},
     proto::{
-        manifest_record, storage_record,
-        sync_message::{self, Content as SyncContent},
-        ManifestRecord, StorageRecord, SyncMessage,
+        manifest_record, storage_record, sync_message, ManifestRecord, StorageRecord, SyncMessage,
     },
     protocol::{Aci, ServiceId},
     push_service::PushService,
@@ -41,10 +39,11 @@ use crate::model::contacts::Contact;
 use crate::model::groups::Group;
 use crate::storage_record::{
     account_profile_key, chat_folder_unknown_fields, contact_archived, contact_blocked,
-    contact_muted_until, encode_chat_folder_record, group_archived, group_muted_until,
-    set_account_note_to_self_archived, set_account_pinned_conversations, set_account_profile,
-    set_contact_archived, set_contact_blocked, set_contact_muted_until, set_group_archived,
-    set_group_muted_until, set_sticker_pack_state, sticker_pack_state, StorageRecordEditError,
+    contact_muted_until, contact_whitelisted, encode_chat_folder_record, group_archived,
+    group_muted_until, set_account_note_to_self_archived, set_account_pinned_conversations,
+    set_account_profile, set_contact_archived, set_contact_blocked, set_contact_muted_until,
+    set_contact_whitelisted, set_group_archived, set_group_muted_until, set_sticker_pack_state,
+    sticker_pack_state, StorageRecordEditError,
 };
 use crate::store::{
     StickerPackRecordState, StorageRecordIdentity, StorageRecordKey, StorageSyncCursor, Store,
@@ -57,6 +56,9 @@ use super::Registered;
 /// Maximum number of storage-service keys to request in a single `ReadOperation`.
 /// Signal Desktop uses 2500; the server's hard limit is ~5120.
 const STORAGE_SERVICE_BATCH_SIZE: usize = 2500;
+
+/// How long a best-effort sync message may hold up what it follows.
+const BEST_EFFORT_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a chat-folder tombstone stays in the manifest before this device
 /// drops it. Signal-Desktop uses `max(messageQueueTime, 30 days)`; presage has
@@ -94,24 +96,40 @@ impl<S: Store> Manager<S, Registered> {
     /// Best-effort by design: what changed is already written, so a failure
     /// here costs propagation delay, not correctness.
     pub(super) async fn notify_fetch_latest(&mut self, kind: sync_message::fetch_latest::Type) {
-        let mut sender = match self.new_message_sender().await {
-            Ok(sender) => sender,
-            Err(e) => {
-                warn!(%e, ?kind, "building the sync sender to notify other devices failed");
-                return;
+        self.send_best_effort_sync(
+            sync_message::FetchLatest {
+                r#type: Some(kind.into()),
+            },
+            kind,
+        )
+        .await
+    }
+
+    /// Send our other devices a sync message whose loss costs only propagation
+    /// delay: a failure is logged as `kind`, never returned.
+    pub(super) async fn send_best_effort_sync(
+        &mut self,
+        message: impl Into<SyncMessage>,
+        kind: impl std::fmt::Debug,
+    ) {
+        let send = async {
+            let mut sender = match self.new_message_sender().await {
+                Ok(sender) => sender,
+                Err(e) => {
+                    warn!(%e, ?kind, "building the sync sender to notify other devices failed");
+                    return;
+                }
+            };
+
+            if let Err(e) = sender.send_sync_message(message).await {
+                warn!(%e, ?kind, "notifying other devices failed");
             }
         };
-
-        if let Err(e) = sender
-            .send_sync_message(SyncMessage {
-                content: Some(SyncContent::FetchLatest(sync_message::FetchLatest {
-                    r#type: Some(kind.into()),
-                })),
-                ..SyncMessage::with_padding(&mut rand::rng())
-            })
+        if tokio::time::timeout(BEST_EFFORT_SYNC_TIMEOUT, send)
             .await
+            .is_err()
         {
-            warn!(%e, ?kind, "notifying other devices failed");
+            warn!(?kind, "notifying other devices took too long");
         }
     }
 
@@ -663,6 +681,9 @@ impl<S: Store> Manager<S, Registered> {
                 .await?;
             return Ok(());
         };
+        // Catching up can bring a newer record than this row was read with. What
+        // the row didn't owe by now is another device's change, not ours.
+        let owed = pending_publish_intent(&self.store, service_id, &contact, true).await;
         match self
             .update_storage_record(&StorageRecordKey::Contact(*service_id), |record| {
                 // One closure settles every publishable field — the pending
@@ -670,7 +691,7 @@ impl<S: Store> Manager<S, Registered> {
                 // clear the flag another still needs. `PendingPublish::diff`
                 // is the shared enumeration of those fields, so this writes
                 // exactly what the merge guard protects.
-                let diff = PendingPublish::diff(record, &contact)?;
+                let diff = PendingPublish::diff(record, &contact)?.only(owed);
                 diff.any().then(|| diff.apply(record, &contact)).transpose()
             })
             .await
@@ -1205,12 +1226,17 @@ pub(super) fn merge_contact_from_snapshot(
     }
     let PendingPublish {
         blocked,
+        whitelisted,
         muted,
         archived,
     } = pending;
     if blocked && contact.blocked != existing.blocked {
         contact.blocked = existing.blocked;
         preserved.push("blocked");
+    }
+    if whitelisted && contact.whitelisted != existing.whitelisted {
+        contact.whitelisted = existing.whitelisted;
+        preserved.push("whitelisted");
     }
     if muted && contact.muted_until_timestamp != existing.muted_until_timestamp {
         contact.muted_until_timestamp = existing.muted_until_timestamp;
@@ -1237,6 +1263,7 @@ pub(super) fn merge_contact_from_snapshot(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingPublish {
     pub blocked: bool,
+    pub whitelisted: bool,
     pub muted: bool,
     pub archived: bool,
 }
@@ -1244,15 +1271,27 @@ pub(super) struct PendingPublish {
 impl PendingPublish {
     const ALL: Self = Self {
         blocked: true,
+        whitelisted: true,
         muted: true,
         archived: true,
     };
+
+    /// What `local` may owe when there is no record to compare it with. Every
+    /// new contact starts without profile sharing, so that alone is nobody's
+    /// choice: it counts only once sharing is on, or off because of a block.
+    fn without_record(local: &Contact) -> Self {
+        Self {
+            whitelisted: local.whitelisted || local.blocked,
+            ..Self::ALL
+        }
+    }
 
     /// The publishable fields on which `local` disagrees with the published
     /// record bytes.
     fn diff(record: &[u8], local: &Contact) -> Result<Self, StorageRecordEditError> {
         Ok(Self {
             blocked: contact_blocked(record)? != local.blocked,
+            whitelisted: contact_whitelisted(record)? != local.whitelisted,
             muted: contact_muted_until(record)? != local.muted_until_timestamp,
             archived: contact_archived(record)? != local.archived,
         })
@@ -1262,8 +1301,18 @@ impl PendingPublish {
     fn between(a: &Contact, b: &Contact) -> Self {
         Self {
             blocked: a.blocked != b.blocked,
+            whitelisted: a.whitelisted != b.whitelisted,
             muted: a.muted_until_timestamp != b.muted_until_timestamp,
             archived: a.archived != b.archived,
+        }
+    }
+
+    fn only(self, owed: Self) -> Self {
+        Self {
+            blocked: self.blocked && owed.blocked,
+            whitelisted: self.whitelisted && owed.whitelisted,
+            muted: self.muted && owed.muted,
+            archived: self.archived && owed.archived,
         }
     }
 
@@ -1275,12 +1324,16 @@ impl PendingPublish {
     fn apply(self, record: &[u8], local: &Contact) -> Result<Vec<u8>, StorageRecordEditError> {
         let Self {
             blocked,
+            whitelisted,
             muted,
             archived,
         } = self;
         let mut edited = record.to_vec();
         if blocked {
             edited = set_contact_blocked(&edited, local.blocked)?;
+        }
+        if whitelisted {
+            edited = set_contact_whitelisted(&edited, local.whitelisted)?;
         }
         if muted {
             edited = set_contact_muted_until(&edited, local.muted_until_timestamp)?;
@@ -1582,7 +1635,7 @@ pub(super) async fn group_pending_publish_intent<S: Store>(
 /// the guard in here means no caller can forget it. Call this *before* the
 /// fresh identity from an in-flight sync overwrites the stored bytes. No
 /// record to diff against — never published, unreadable, or malformed — means
-/// everything local is intent.
+/// [`PendingPublish::without_record`].
 pub(super) async fn pending_publish_intent<S: Store>(
     store: &S,
     service_id: &ServiceId,
@@ -1593,10 +1646,9 @@ pub(super) async fn pending_publish_intent<S: Store>(
         return PendingPublish::default();
     }
     match store.contact_storage_identity(service_id).await {
-        Ok(Some(identity)) => {
-            PendingPublish::diff(&identity.record, local).unwrap_or(PendingPublish::ALL)
-        }
-        _ => PendingPublish::ALL,
+        Ok(Some(identity)) => PendingPublish::diff(&identity.record, local)
+            .unwrap_or_else(|_| PendingPublish::without_record(local)),
+        _ => PendingPublish::without_record(local),
     }
 }
 
@@ -2454,6 +2506,54 @@ mod tests {
         assert!(preserved.contains(&"blocked"));
     }
 
+    #[test]
+    fn a_publish_leaves_what_it_did_not_owe_as_the_newer_record_has_it() {
+        let owed = PendingPublish {
+            muted: true,
+            ..Default::default()
+        };
+        let changed = PendingPublish {
+            whitelisted: true,
+            muted: true,
+            ..Default::default()
+        };
+        assert_eq!(changed.only(owed), owed);
+    }
+
+    #[test]
+    fn profile_sharing_nobody_chose_is_not_published() {
+        let owes = |blocked, whitelisted| {
+            let mut local = stored_contact();
+            local.blocked = blocked;
+            local.whitelisted = whitelisted;
+            PendingPublish::without_record(&local).whitelisted
+        };
+        assert!(!owes(false, false), "a new contact that was only muted");
+        assert!(owes(true, false));
+        assert!(owes(false, true));
+    }
+
+    #[test]
+    fn a_pending_profile_sharing_change_survives_the_record_it_replaces() {
+        let mut local = stored_contact();
+        local.whitelisted = false;
+
+        let mut incoming = empty_record_contact();
+        incoming.whitelisted = true;
+
+        let preserved = merge_contact_from_snapshot(
+            &mut incoming,
+            local,
+            PendingPublish {
+                whitelisted: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(!incoming.whitelisted);
+        assert!(preserved.contains(&"whitelisted"));
+    }
+
     /// Without a pending change the remote value is authoritative, so a block or
     /// unblock made on another device still lands here.
     #[test]
@@ -2691,6 +2791,7 @@ mod tests {
         .encode_to_vec();
         let mut local = stored_contact();
         local.blocked = true;
+        local.whitelisted = true;
         local.muted_until_timestamp = i64::MAX as u64;
         local.archived = true;
 
