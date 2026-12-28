@@ -2310,24 +2310,20 @@ impl<S: Store> Manager<S, Registered> {
     /// The official clients also leave a group they block; that is
     /// [`leave_group`](Self::leave_group), the caller's to run. After an unblock,
     /// [`hydrate_groups`](Self::hydrate_groups) brings the group up to date.
-    ///
-    /// Returns whether this changed anything.
     pub async fn set_group_blocked(
         &mut self,
         master_key: GroupMasterKeyBytes,
         blocked: bool,
-    ) -> Result<bool, Error<S::Error>> {
+    ) -> Result<(), Error<S::Error>> {
         let response = block_response(blocked);
-        let mut changed = false;
         self.edit_group_for_publish(master_key, |group| {
-            changed = group.blocked != blocked;
             let (next, _) = respond(Standing::of_group(group), response, false);
             next.apply_to_group(group);
         })
         .await?;
         self.send_best_effort_sync(group_request_response(master_key, response), response)
             .await;
-        Ok(changed)
+        Ok(())
     }
 
     async fn respond_to_chat(
@@ -4090,17 +4086,14 @@ fn group_request_response(
 }
 
 /// A group change of ours as our other devices are told of it, sent to nobody else.
-fn sent_group_change(context: GroupContextV2, timestamp: u64) -> SyncMessage {
-    SyncMessage {
-        content: Some(SyncContent::Sent(sync_message::Sent {
+fn sent_group_change(context: GroupContextV2, timestamp: u64) -> sync_message::Sent {
+    sync_message::Sent {
+        timestamp: Some(timestamp),
+        message: Some(DataMessage {
             timestamp: Some(timestamp),
-            message: Some(DataMessage {
-                timestamp: Some(timestamp),
-                group_v2: Some(context),
-                ..Default::default()
-            }),
+            group_v2: Some(context),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     }
 }
