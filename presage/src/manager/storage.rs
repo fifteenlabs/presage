@@ -1619,9 +1619,15 @@ async fn unarchive_pinned<S: Store>(
     store: &mut S,
     progress: &QueueProgress,
     state: &AccountChatState,
-    contact_pending: &std::collections::HashSet<ServiceId>,
-    group_pending: &std::collections::HashSet<GroupMasterKeyBytes>,
 ) {
+    let contact_pending = store
+        .contacts_needing_storage_sync()
+        .await
+        .unwrap_or_default();
+    let group_pending = store
+        .groups_needing_storage_sync()
+        .await
+        .unwrap_or_default();
     for thread in state.pinned_threads() {
         match thread {
             Thread::Contact(service_id) => {
@@ -1816,22 +1822,10 @@ async fn sync_storage_service<S: Store>(
         .collect();
     debug!(total, "storage sync: fetching storage records in batches");
 
-    // Read once for the whole sync rather than per record. These contacts hold a
-    // local change the server has not taken yet, so the record we are about to
-    // merge is the one we are about to overwrite — letting it win would discard
-    // the user's action and then publish the discarded value back.
-    let contact_pending: std::collections::HashSet<ServiceId> = store
-        .contacts_needing_storage_sync()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let group_pending: std::collections::HashSet<GroupMasterKeyBytes> = store
-        .groups_needing_storage_sync()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    // Subjects with a local change the server has not taken yet: the record we are
+    // about to merge is the one we are about to overwrite, and letting it win would
+    // discard the user's action. Contacts and groups are read again as each one is
+    // merged, since the user can block one while the records download.
     let folder_pending: std::collections::HashSet<Uuid> = store
         .chat_folders_needing_storage_sync()
         .await
@@ -1845,14 +1839,8 @@ async fn sync_storage_service<S: Store>(
         .into_iter()
         .collect();
     let account_pending = store.account_needs_storage_sync().await.unwrap_or_default();
-    if !contact_pending.is_empty()
-        || !group_pending.is_empty()
-        || !folder_pending.is_empty()
-        || !sticker_pack_pending.is_empty()
-    {
+    if !folder_pending.is_empty() || !sticker_pack_pending.is_empty() {
         debug!(
-            contacts = contact_pending.len(),
-            groups = group_pending.len(),
             folders = folder_pending.len(),
             sticker_packs = sticker_pack_pending.len(),
             "storage sync: subjects with an unpublished local change"
@@ -1919,7 +1907,11 @@ async fn sync_storage_service<S: Store>(
                             store,
                             &service_id,
                             &existing,
-                            contact_pending.contains(&service_id),
+                            store
+                                .contacts_needing_storage_sync()
+                                .await
+                                .unwrap_or_default()
+                                .contains(&service_id),
                         )
                         .await;
                         merge_contact_from_snapshot(&mut contact, existing, pending);
@@ -1969,7 +1961,11 @@ async fn sync_storage_service<S: Store>(
                                 store,
                                 master_key,
                                 &existing,
-                                group_pending.contains(&master_key),
+                                store
+                                    .groups_needing_storage_sync()
+                                    .await
+                                    .unwrap_or_default()
+                                    .contains(&master_key),
                             )
                             .await;
                             merge_group_from_snapshot(&mut existing, &gr, pending);
@@ -2105,8 +2101,7 @@ async fn sync_storage_service<S: Store>(
                     if let Err(e) = store.save_account_storage_identity(&identity).await {
                         warn!(%e, "storage sync: failed to save account storage identity");
                     }
-                    unarchive_pinned(store, progress, &merged, &contact_pending, &group_pending)
-                        .await;
+                    unarchive_pinned(store, progress, &merged).await;
                 }
                 Some(other) => {
                     debug!(?other, "storage sync: skipping unmodelled record");
