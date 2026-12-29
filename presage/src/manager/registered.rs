@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +40,7 @@ use libsignal_service::{
             sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
         AttachmentPointer, DataMessage, EditMessage, GroupContextV2, GroupV2Record, NullMessage,
-        StorageRecord, SyncMessage, Verified,
+        StorageRecord, SyncMessage,
     },
     protocol::{
         Aci, CiphertextMessageType, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId,
@@ -5204,8 +5205,7 @@ async fn upsert_contact_from_profile<S: Store>(
     sender: ServiceId,
     profile_key: ProfileKey,
 ) -> Result<(), Error<<S as Store>::Error>> {
-    let existing_contact = store.contact_by_id(&sender).await?;
-    if existing_contact.is_none()
+    if store.contact_by_id(&sender).await?.is_none()
         || store
             .profile_key(&sender)
             .await?
@@ -5213,60 +5213,17 @@ async fn upsert_contact_from_profile<S: Store>(
     {
         if let Some(aci) = sender.aci() {
             let sender_uuid: Uuid = aci.into();
-            let encrypted_profile = identified_websocket
-                .retrieve_profile_by_id(aci, Some(profile_key))
-                .await?;
-            let profile_cipher = ProfileCipher::new(profile_key);
-            let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
-
-            let mut contact = existing_contact.unwrap_or(Contact {
-                uuid: sender_uuid,
-                phone_number: None,
-                name: String::new(),
-                verified: Verified::default(),
-                profile_key: Vec::new(),
-                expire_timer: 0,
-                expire_timer_version: 2,
-                inbox_position: 0,
-                avatar: None,
-                pni: None,
-                username: None,
-                blocked: false,
-                whitelisted: false,
-                archived: false,
-                marked_unread: false,
-                muted_until_timestamp: 0,
-                hide_story: false,
-                hidden: false,
-                unregistered_at_timestamp: 0,
-                pni_signature_verified: false,
-                system_given_name: String::new(),
-                system_family_name: String::new(),
-                system_nickname: String::new(),
-                nickname_given_name: String::new(),
-                nickname_family_name: String::new(),
-                note: String::new(),
-            });
-
-            // A profile with no name says nothing about what this contact is called:
-            // the profile name proper lives in `signal_profiles` (written by
-            // `save_profile` on the same fetch), and `Contact::name` is the weaker
-            // fallback *below* it in display order. Blanking it on a nameless profile
-            // dropped that fallback for nothing — the same reasoning as
-            // `merge_contact_from_snapshot`, on the receive path instead of a sync.
-            let fetched_name = decrypted_profile
-                .name
-                .map(|pn| pn.to_string())
-                .unwrap_or_default();
-            if !fetched_name.is_empty() {
-                contact.name = fetched_name;
-            }
-            contact.profile_key = profile_key.bytes.to_vec();
-            contact.expire_timer = data_message.expire_timer.unwrap_or_default();
-            contact.expire_timer_version = merged_expire_timer_version(
-                data_message.expire_timer_version,
-                contact.expire_timer_version,
-            );
+            let fetch_name = async {
+                let encrypted_profile = identified_websocket
+                    .retrieve_profile_by_id(aci, Some(profile_key))
+                    .await?;
+                let profile = ProfileCipher::new(profile_key).decrypt(encrypted_profile)?;
+                Ok::<_, Error<S::Error>>(profile.name.map(|name| name.to_string()))
+            };
+            let load = || async { Ok(store.contact_by_id(&sender).await?) };
+            let contact =
+                contact_with_profile(sender_uuid, data_message, profile_key, fetch_name, load)
+                    .await?;
 
             info!(%sender_uuid, "saved contact on first sight");
 
@@ -5277,6 +5234,46 @@ async fn upsert_contact_from_profile<S: Store>(
         }
     }
     Ok(())
+}
+
+/// The contact to save once their profile is fetched. It is loaded after the fetch, never
+/// before: a block, mute or archive made while we wait would be undone by the older copy.
+/// Signal-Desktop and Signal-iOS also change only the profile's own fields.
+async fn contact_with_profile<E, F>(
+    uuid: Uuid,
+    data_message: &DataMessage,
+    profile_key: ProfileKey,
+    fetch_name: impl Future<Output = Result<Option<String>, E>>,
+    load: impl FnOnce() -> F,
+) -> Result<Contact, E>
+where
+    F: Future<Output = Result<Option<Contact>, E>>,
+{
+    let fetched_name = fetch_name.await?.unwrap_or_default();
+    let mut contact = load().await?.unwrap_or_else(|| Contact::minimal(uuid));
+
+    // A profile with no name says nothing about what this contact is called:
+    // the profile name proper lives in `signal_profiles` (written by
+    // `save_profile` on the same fetch), and `Contact::name` is the weaker
+    // fallback *below* it in display order. Blanking it on a nameless profile
+    // dropped that fallback for nothing — the same reasoning as
+    // `merge_contact_from_snapshot`, on the receive path instead of a sync.
+    if !fetched_name.is_empty() {
+        contact.name = fetched_name;
+    }
+    contact.profile_key = profile_key.bytes.to_vec();
+    // A newer timer may have been set during the fetch.
+    if data_message
+        .expire_timer_version
+        .is_none_or(|version| version >= contact.expire_timer_version)
+    {
+        contact.expire_timer = data_message.expire_timer.unwrap_or_default();
+    }
+    contact.expire_timer_version = merged_expire_timer_version(
+        data_message.expire_timer_version,
+        contact.expire_timer_version,
+    );
+    Ok(contact)
 }
 
 /// Whether a request failed because its connection went away rather than
@@ -5478,6 +5475,47 @@ mod tests {
         DataMessage {
             body: Some("hi".into()),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_made_while_a_profile_is_fetched_are_kept() {
+        let uuid = Uuid::from_u128(1);
+        let key = ProfileKey::create([7; 32]);
+        let message = DataMessage {
+            expire_timer: Some(60),
+            expire_timer_version: Some(3),
+            ..text()
+        };
+        // Once for someone we had, once for someone new.
+        for before in [Some(Contact::minimal(uuid)), None] {
+            let stored = std::sync::Mutex::new(before);
+            let fetch_name = async {
+                tokio::task::yield_now().await;
+                *stored.lock().unwrap() = Some(Contact {
+                    blocked: true,
+                    archived: true,
+                    muted_until_timestamp: 5,
+                    expire_timer: 30,
+                    expire_timer_version: 4,
+                    ..Contact::minimal(uuid)
+                });
+                Ok::<_, ()>(Some("Ana".to_string()))
+            };
+            let load = || async { Ok(stored.lock().unwrap().take()) };
+
+            let contact = contact_with_profile(uuid, &message, key, fetch_name, load)
+                .await
+                .unwrap();
+
+            assert!(contact.blocked && contact.archived);
+            assert_eq!(contact.muted_until_timestamp, 5);
+            assert_eq!(
+                (contact.expire_timer, contact.expire_timer_version),
+                (30, 4)
+            );
+            assert_eq!(contact.name, "Ana");
+            assert_eq!(contact.profile_key, key.bytes.to_vec());
         }
     }
 
