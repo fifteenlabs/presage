@@ -47,7 +47,7 @@ pub enum Received {
     PeerDecryptionError { sender: ServiceId },
 
     /// Another of our devices blocked, unblocked, accepted or reported someone, or
-    /// blocked, unblocked or accepted `groups`.
+    /// did so to `groups`.
     /// `at` is when they did it, which can be long ago if we were offline.
     ChatNotices {
         at: chrono::DateTime<chrono::Utc>,

@@ -59,7 +59,6 @@ impl ChatNotice {
 
 pub type ChatNotices = Vec<(Aci, ChatNotice)>;
 
-/// Never `ReportedSpam`.
 pub type GroupNotices = Vec<(GroupMasterKeyBytes, ChatNotice)>;
 
 #[derive(Debug, Default)]
@@ -247,7 +246,6 @@ async fn apply_response<S: Store>(
             .map(|(was, _)| answer(was).1)
             .unwrap_or_default()
             .into_iter()
-            .filter(|notice| *notice != ChatNotice::ReportedSpam)
             .map(|notice| (master_key, notice))
             .collect(),
     })
@@ -286,19 +284,19 @@ async fn change_contact<S: Store>(
 /// Reads the group again once nothing else is moving it, so an older copy is
 /// never saved over a newer one. A change that does nothing doesn't wait for
 /// that: an edit can hold the receive loop up for as long as its requests take.
-/// Returns what the group was and what it became, when that differs.
+/// Returns what the group was and what it is now, `None` for an unknown group.
 async fn change_group<S: Store>(
     store: &mut S,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     change: impl Fn(Standing) -> Standing,
 ) -> Result<Option<(Standing, Standing)>, S::ContentsStoreError> {
-    let stays = store.group(master_key).await?.is_none_or(|group| {
-        let now = Standing::of_group(&group);
-        change(now) == now
-    });
-    if stays {
+    let Some(group) = store.group(master_key).await? else {
         return Ok(None);
+    };
+    let now = Standing::of_group(&group);
+    if change(now) == now {
+        return Ok(Some((now, now)));
     }
     let _moving = progress.moving(&master_key).await;
     let Some(mut group) = store.group(master_key).await? else {
@@ -321,7 +319,7 @@ async fn change_group<S: Store>(
             }
         }
     }
-    Ok((next != now).then_some((now, next)))
+    Ok(Some((now, next)))
 }
 
 async fn apply_list<S: Store>(
