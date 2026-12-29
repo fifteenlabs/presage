@@ -2595,25 +2595,31 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
-    /// Report the person who added this account to a group, for the messages they
-    /// sent there. The group keeps its state; blocking it as well is
+    /// Report a whole chat for the messages `sender` sent there: the contact
+    /// themselves, or whoever added this account to the group. The chat keeps its
+    /// state; blocking it as well is [`set_blocked`](Self::set_blocked) or
     /// [`set_group_blocked`](Self::set_group_blocked). Our other devices show the
-    /// report in the group, best effort.
-    pub async fn report_group_spam(
+    /// report in the chat, best effort.
+    pub async fn report_chat_spam(
         &mut self,
-        master_key: GroupMasterKeyBytes,
-        added_by: Aci,
+        thread: &Thread,
+        sender: Aci,
         messages: Vec<ReportedMessage>,
     ) -> Result<(), Error<S::Error>> {
         let service = self.identified_push_service();
         for ReportedMessage { server_guid, token } in messages {
             service
-                .report_spam(&added_by.into(), server_guid, token)
+                .report_spam(&sender.into(), server_guid, token)
                 .await?;
         }
         let response = MessageRequestResponseType::Spam;
-        self.send_best_effort_sync(group_request_response(master_key, response), response)
-            .await;
+        match thread {
+            Thread::Contact(service_id) => self.sync_chat_response(*service_id, response).await,
+            Thread::Group(master_key) => {
+                self.send_best_effort_sync(group_request_response(*master_key, response), response)
+                    .await
+            }
+        }
         Ok(())
     }
 
