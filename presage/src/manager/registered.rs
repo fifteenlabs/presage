@@ -1161,11 +1161,7 @@ impl<S: Store> Manager<S, Registered> {
             }
         };
 
-        let context = GroupContextV2 {
-            master_key: Some(master_key_bytes.to_vec()),
-            revision: Some(applied_revision),
-            group_change: Some(signed_change.encode_to_vec()),
-        };
+        let context = group_context(master_key_bytes, applied_revision, &signed_change);
         // It has landed: failing now would invite making it again. Without it, our copy
         // follows the log instead.
         let change = operations
@@ -4839,6 +4835,19 @@ async fn is_blocked_content<S: Store>(
 enum GroupRef<'a> {
     MasterKey(&'a [u8]),
     Id(&'a [u8]),
+}
+
+/// The context that carries a signed change to the group.
+pub(super) fn group_context(
+    master_key: &GroupMasterKeyBytes,
+    revision: u32,
+    change: &libsignal_service::proto::GroupChange,
+) -> GroupContextV2 {
+    GroupContextV2 {
+        master_key: Some(master_key.to_vec()),
+        revision: Some(revision),
+        group_change: Some(change.encode_to_vec()),
+    }
 }
 
 /// Put the group's context on a group message.

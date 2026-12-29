@@ -4,10 +4,13 @@ use libsignal_service::{
     groups_v2::{
         AccessRequired, GroupInviteLink, GroupJoinInfo, GroupOperations, GroupsManager, Role,
     },
-    prelude::{ProtobufMessage, ServiceError},
+    prelude::ServiceError,
     proto::{group_change, GroupChange, GroupContextV2},
     protocol::Aci,
-    zkgroup::groups::{GroupMasterKey, GroupSecretParams},
+    zkgroup::{
+        groups::{GroupMasterKey, GroupSecretParams},
+        GroupMasterKeyBytes,
+    },
 };
 use rand::{rngs::StdRng, SeedableRng};
 use tracing::{debug, warn};
@@ -15,12 +18,13 @@ use tracing::{debug, warn};
 use super::{
     group_updates::save_newest,
     registered::{
-        fetch_newest_group, load_group, GroupCredentials, Newest, GROUP_UPDATE_CONFLICT_RETRIES,
+        fetch_newest_group, group_context, load_group, GroupCredentials, Newest,
+        GROUP_UPDATE_CONFLICT_RETRIES,
     },
     Registered,
 };
 use crate::{
-    model::groups::{AccessControl, Group, GroupJoin, Member, RequestingMember},
+    model::groups::{AccessControl, Group, GroupJoin, GroupLinkAccess, Member, RequestingMember},
     store::Store,
     AvatarBytes, Error, Manager,
 };
@@ -88,16 +92,16 @@ impl<S: Store> Manager<S, Registered> {
                 version: info.version + 1,
                 ..Default::default()
             };
-            match info.add_from_invite_link {
+            match GroupLinkAccess::from(info.add_from_invite_link) {
                 _ if info.pending_admin_approval => return Ok(None),
-                AccessRequired::Any => actions.add_members.push(
+                GroupLinkAccess::Anyone => actions.add_members.push(
                     operations
                         .build_join_from_invite_link_action(&credential, &server_public_params),
                 ),
-                AccessRequired::Administrator => actions.add_members_pending_admin_approval.push(
+                GroupLinkAccess::AdminApproval => actions.add_members_pending_admin_approval.push(
                     operations.build_request_to_join_action(&credential, &server_public_params),
                 ),
-                _ => return Err(Error::GroupLinkNotActive),
+                GroupLinkAccess::Off => return Err(Error::GroupLinkNotActive),
             }
             Ok(Some(actions))
         })
@@ -110,7 +114,7 @@ impl<S: Store> Manager<S, Registered> {
             ),
             Ok((info, Some(change))) => {
                 let version = info.version + 1;
-                let context = context_of(link, version, &change);
+                let context = group_context(&master_key, version, &change);
                 let known = placeholder(link, &info, version, self_aci);
                 if info.add_from_invite_link == AccessRequired::Administrator {
                     (GroupJoin::Requested(context), known)
@@ -168,15 +172,22 @@ impl<S: Store> Manager<S, Registered> {
     /// send, as for [`join_group_by_link`](Self::join_group_by_link).
     pub async fn cancel_group_join_request(
         &mut self,
-        link: &GroupInviteLink,
+        master_key_bytes: &GroupMasterKeyBytes,
     ) -> Result<Option<GroupContextV2>, Error<S::Error>> {
         let progress = self.state.queue_progress.clone();
         progress.until_read_for_edit().await?;
         let self_aci = self.state.data.service_ids.aci();
+        let link = &GroupInviteLink {
+            master_key: *master_key_bytes,
+            password: self
+                .stored_group(master_key_bytes)
+                .await?
+                .invite_link_password,
+        };
         let operations = GroupOperations::new(secret_params(link));
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
 
-        let _moving = progress.moving(&link.master_key).await;
+        let _moving = progress.moving(master_key_bytes).await;
         let (info, change) = change_through_link(&mut groups_manager, link, |info| {
             if !info.pending_admin_approval {
                 return Ok(None);
@@ -191,13 +202,14 @@ impl<S: Store> Manager<S, Registered> {
         })
         .await?;
 
-        let context = change.map(|change| context_of(link, info.version + 1, &change));
-        if let Some(mut group) = load_group(&self.store, link.master_key).await {
+        let context =
+            change.map(|change| group_context(master_key_bytes, info.version + 1, &change));
+        if let Some(mut group) = load_group(&self.store, *master_key_bytes).await {
             group.requesting_members.retain(|r| r.aci != self_aci);
             if let Some(revision) = context.as_ref().and_then(|context| context.revision) {
                 group.revision = group.revision.max(revision);
             }
-            self.store.save_group(link.master_key, group).await?;
+            self.store.save_group(*master_key_bytes, group).await?;
         }
         Ok(context)
     }
@@ -254,14 +266,6 @@ async fn change_through_link<E: std::error::Error>(
     }
 }
 
-fn context_of(link: &GroupInviteLink, revision: u32, change: &GroupChange) -> GroupContextV2 {
-    GroupContextV2 {
-        master_key: Some(link.master_key.to_vec()),
-        revision: Some(revision),
-        group_change: Some(change.encode_to_vec()),
-    }
-}
-
 /// The group as its link shows it, with this account asking to join: all the server
 /// tells until an administrator approves.
 fn placeholder(
@@ -312,7 +316,6 @@ mod tests {
     use libsignal_service::prelude::Uuid;
 
     use super::*;
-    use crate::model::groups::GroupLinkAccess;
 
     #[test]
     fn a_group_asked_to_join_shows_what_the_link_does_and_waits() {
