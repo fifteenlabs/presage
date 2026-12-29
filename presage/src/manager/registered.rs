@@ -2354,7 +2354,7 @@ impl<S: Store> Manager<S, Registered> {
             next.apply_to_group(group);
         })
         .await?;
-        self.send_best_effort_sync(group_request_response(master_key, response), response)
+        self.sync_chat_response(&Thread::Group(master_key), response)
             .await;
         Ok(())
     }
@@ -2369,20 +2369,19 @@ impl<S: Store> Manager<S, Registered> {
             next.apply_to(contact);
         })
         .await?;
-        self.sync_chat_response(service_id, response).await;
+        self.sync_chat_response(&Thread::Contact(service_id), response)
+            .await;
         Ok(())
     }
 
-    /// The message names the chat by ACI, so nothing is sent for a PNI.
-    async fn sync_chat_response(
-        &mut self,
-        service_id: ServiceId,
-        response: MessageRequestResponseType,
-    ) {
-        if let ServiceId::Aci(aci) = service_id {
-            self.send_best_effort_sync(message_request_response(aci, response), response)
-                .await;
-        }
+    /// The message names a contact by ACI, so nothing is sent for a PNI.
+    async fn sync_chat_response(&mut self, thread: &Thread, response: MessageRequestResponseType) {
+        let message = match thread {
+            Thread::Contact(ServiceId::Aci(aci)) => message_request_response(*aci, response),
+            Thread::Contact(ServiceId::Pni(_)) => return,
+            Thread::Group(master_key) => group_request_response(*master_key, response),
+        };
+        self.send_best_effort_sync(message, response).await;
     }
 
     /// Set a chat's mute expiry (ms since epoch; `0` unmutes, `i64::MAX` is
@@ -2589,7 +2588,7 @@ impl<S: Store> Manager<S, Registered> {
             self.respond_to_chat(sender, MessageRequestResponseType::BlockAndSpam)
                 .await
         } else {
-            self.sync_chat_response(sender, MessageRequestResponseType::Spam)
+            self.sync_chat_response(&Thread::Contact(sender), MessageRequestResponseType::Spam)
                 .await;
             Ok(())
         }
@@ -2612,14 +2611,8 @@ impl<S: Store> Manager<S, Registered> {
                 .report_spam(&sender.into(), server_guid, token)
                 .await?;
         }
-        let response = MessageRequestResponseType::Spam;
-        match thread {
-            Thread::Contact(service_id) => self.sync_chat_response(*service_id, response).await,
-            Thread::Group(master_key) => {
-                self.send_best_effort_sync(group_request_response(*master_key, response), response)
-                    .await
-            }
-        }
+        self.sync_chat_response(thread, MessageRequestResponseType::Spam)
+            .await;
         Ok(())
     }
 
