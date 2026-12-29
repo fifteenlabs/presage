@@ -1,7 +1,8 @@
 use base64::Engine;
 use libsignal_service::{
-    groups_v2::{AccessRequired, GroupChange, GroupChanges, Role},
+    groups_v2::{AccessRequired, GroupChange, GroupChanges, GroupInviteLink, Role},
     prelude::{ProfileKey, Timer, Uuid},
+    proto::GroupContextV2,
     protocol::{Aci, Pni, ServiceId},
     zkgroup::GroupMasterKeyBytes,
     ServiceIdExt,
@@ -44,6 +45,49 @@ impl From<GroupAccess> for AccessRequired {
     }
 }
 
+/// Who a group's invite link lets in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupLinkAccess {
+    Off,
+    Anyone,
+    /// Whoever opens the link asks to join, and an administrator decides.
+    AdminApproval,
+}
+
+impl From<GroupLinkAccess> for AccessRequired {
+    fn from(access: GroupLinkAccess) -> Self {
+        match access {
+            GroupLinkAccess::Off => AccessRequired::Unsatisfiable,
+            GroupLinkAccess::Anyone => AccessRequired::Any,
+            GroupLinkAccess::AdminApproval => AccessRequired::Administrator,
+        }
+    }
+}
+
+impl From<AccessRequired> for GroupLinkAccess {
+    fn from(access: AccessRequired) -> Self {
+        match access {
+            AccessRequired::Any => GroupLinkAccess::Anyone,
+            AccessRequired::Administrator => GroupLinkAccess::AdminApproval,
+            AccessRequired::Unknown | AccessRequired::Member | AccessRequired::Unsatisfiable => {
+                GroupLinkAccess::Off
+            }
+        }
+    }
+}
+
+/// What came of opening a group's invite link, from
+/// [`Manager::join_group_by_link`](crate::Manager::join_group_by_link).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupJoin {
+    /// The context carries the signed change, to send to the group.
+    Joined(GroupContextV2),
+    /// As for `Joined`. The members can't be told, so only our own devices are.
+    Requested(GroupContextV2),
+    AlreadyMember,
+    AlreadyRequested,
+}
+
 /// A new photo for a group, or none: [`GroupUpdate::avatar`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum GroupAvatarEdit {
@@ -68,6 +112,9 @@ impl std::fmt::Debug for GroupAvatarEdit {
 /// disappearing messages off. `announcements_only` is the membership rule for sending:
 /// set, only administrators may send to the group.
 ///
+/// Turning on the link of a group that never had one creates it. `reset_link` replaces
+/// it, so that the old one stops working. Both are for administrators.
+///
 /// Setting `member_label_access` to [`GroupAccess::Administrators`] is not only a
 /// rule change: it also clears the labels that rule takes away, in the same change —
 /// see [`Group::members_losing_labels`].
@@ -81,6 +128,8 @@ pub struct GroupUpdate {
     pub members_access: Option<GroupAccess>,
     pub member_label_access: Option<GroupAccess>,
     pub announcements_only: Option<bool>,
+    pub link_access: Option<GroupLinkAccess>,
+    pub reset_link: bool,
 }
 
 impl GroupUpdate {
@@ -95,7 +144,7 @@ impl GroupUpdate {
 /// `add` takes any service id: someone whose profile key this account holds joins
 /// outright, anyone else — a PNI-only contact included — is invited and joins when
 /// they accept. `remove` and the role changes are for full members; an invitation
-/// is withdrawn with `remove_pending`.
+/// is withdrawn with `remove_pending`. `approve` and `deny` answer requests to join.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupMembersUpdate {
     pub add: Vec<ServiceId>,
@@ -103,6 +152,8 @@ pub struct GroupMembersUpdate {
     pub remove_pending: Vec<ServiceId>,
     pub promote: Vec<Aci>,
     pub demote: Vec<Aci>,
+    pub approve: Vec<Aci>,
+    pub deny: Vec<Aci>,
 }
 
 impl GroupMembersUpdate {
@@ -207,8 +258,24 @@ impl Group {
             .any(|p| p.service_id() == service_id)
     }
 
-    pub(crate) fn is_requesting(&self, aci: Aci) -> bool {
+    pub fn is_requesting(&self, aci: Aci) -> bool {
         self.requesting_members.iter().any(|r| r.aci == aci)
+    }
+
+    pub fn link_access(&self) -> GroupLinkAccess {
+        self.access_control
+            .as_ref()
+            .map_or(GroupLinkAccess::Off, |ac| ac.add_from_invite_link.into())
+    }
+
+    /// `None` while the link is off, even though the group keeps its password.
+    pub fn invite_link(&self, master_key: GroupMasterKeyBytes) -> Option<GroupInviteLink> {
+        let on =
+            self.link_access() != GroupLinkAccess::Off && !self.invite_link_password.is_empty();
+        on.then(|| GroupInviteLink {
+            master_key,
+            password: self.invite_link_password.clone(),
+        })
     }
 
     /// Changes from a blocked group are dropped, so after an unblock the stored
@@ -687,6 +754,31 @@ pub(crate) mod tests {
             group.set_blocked(blocked);
             assert_eq!((group.blocked, group.needs_hydration), (blocked, stale));
         }
+    }
+
+    #[test]
+    fn the_link_is_there_only_while_it_is_on() {
+        let mut group: Group = server_group(1).into();
+        group.invite_link_password = vec![1; 16];
+        assert_eq!(group.invite_link([7; 32]), None);
+
+        for (access, on) in [
+            (GroupLinkAccess::Off, false),
+            (GroupLinkAccess::Anyone, true),
+            (GroupLinkAccess::AdminApproval, true),
+        ] {
+            group.access_control = Some(AccessControl {
+                attributes: AccessRequired::Member,
+                members: AccessRequired::Member,
+                add_from_invite_link: access.into(),
+                member_label: AccessRequired::Member,
+            });
+            assert_eq!(group.link_access(), access);
+            assert_eq!(group.invite_link([7; 32]).is_some(), on);
+        }
+
+        group.invite_link_password.clear();
+        assert_eq!(group.invite_link([7; 32]), None);
     }
 
     #[test]

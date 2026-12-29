@@ -5,6 +5,7 @@ mod chat_folders;
 mod chat_responses;
 mod confirmation;
 mod group_comparison;
+mod group_links;
 mod group_updates;
 mod linking;
 mod registered;

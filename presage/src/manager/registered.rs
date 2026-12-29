@@ -22,8 +22,8 @@ use libsignal_service::{
     encrypt_device_name,
     groups_v2::{
         decrypt_group, decrypt_group_context_changes, AccessControl, AccessRequired, BannedMember,
-        CredentialsCache, CredentialsCacheError, GroupChange, GroupChanges, GroupMemberCandidate,
-        GroupOperations, GroupsManager, Role, Timer,
+        CredentialsCache, CredentialsCacheError, GroupChange, GroupChanges, GroupInviteLink,
+        GroupMemberCandidate, GroupOperations, GroupsManager, Role, Timer,
     },
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
@@ -98,7 +98,7 @@ use super::storage::{
 };
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
 use crate::{
-    model::groups::{Group, GroupAvatarEdit, GroupMembersUpdate, GroupUpdate},
+    model::groups::{Group, GroupAvatarEdit, GroupLinkAccess, GroupMembersUpdate, GroupUpdate},
     AvatarBytes, Error, Manager,
 };
 
@@ -195,7 +195,7 @@ impl Registered {
         self.data.signal_servers
     }
 
-    fn service_configuration(&self) -> ServiceConfiguration {
+    pub(super) fn service_configuration(&self) -> ServiceConfiguration {
         self.servers().into()
     }
 
@@ -800,7 +800,7 @@ impl<S: Store> Manager<S, Registered> {
                         &clearing,
                         &update,
                         avatar_path.as_deref(),
-                        base.next_version(),
+                        base,
                         rng,
                     )
                 },
@@ -843,6 +843,9 @@ impl<S: Store> Manager<S, Registered> {
     /// them, so they can't come back through the group link; withdrawing an
     /// invitation doesn't. Signal-Android and Signal-Desktop do the same.
     ///
+    /// Denying a request to join bans whoever made it, as removing a member does.
+    /// Requests that were answered or withdrawn already are skipped.
+    ///
     /// Someone already gone from the server's copy is neither removed nor banned.
     /// If that leaves nothing to change, the returned context carries no change,
     /// only the group's current revision.
@@ -877,18 +880,19 @@ impl<S: Store> Manager<S, Registered> {
             .zkgroup_server_public_params;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let (candidates, server) = if update.add.is_empty() && update.remove.is_empty() {
-            (Vec::new(), None)
-        } else {
-            // Only the server's copy says who is banned.
-            let mut csprng = StdRng::from_os_rng();
-            let (candidates, server) = future::try_join(
-                self.group_member_candidates(&update.add),
-                fetch_group(&mut groups_manager, &mut csprng, master_key_bytes),
-            )
-            .await?;
-            (candidates, Some(server))
-        };
+        let (candidates, server) =
+            if update.add.is_empty() && update.remove.is_empty() && update.deny.is_empty() {
+                (Vec::new(), None)
+            } else {
+                // Only the server's copy says who is banned.
+                let mut csprng = StdRng::from_os_rng();
+                let (candidates, server) = future::try_join(
+                    self.group_member_candidates(&update.add),
+                    fetch_group(&mut groups_manager, &mut csprng, master_key_bytes),
+                )
+                .await?;
+                (candidates, Some(server))
+            };
         let _moving = progress.moving(master_key_bytes).await;
         let base = match &server {
             Some(server) => {
@@ -1048,7 +1052,7 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(context))
     }
 
-    async fn stored_group(
+    pub(super) async fn stored_group(
         &self,
         master_key_bytes: &GroupMasterKeyBytes,
     ) -> Result<Group, Error<S::Error>> {
@@ -1436,7 +1440,9 @@ impl<S: Store> Manager<S, Registered> {
         Ok(avatar)
     }
 
-    async fn groups_manager(&self) -> Result<GroupsManager<GroupCredentials>, Error<S::Error>> {
+    pub(super) async fn groups_manager(
+        &self,
+    ) -> Result<GroupsManager<GroupCredentials>, Error<S::Error>> {
         Box::pin(self.groups_manager_with(GroupCredentials::default())).await
     }
 
@@ -2522,7 +2528,7 @@ impl<S: Store> Manager<S, Registered> {
     /// Unlike the contact path there is no `Group::minimal` to fall back on — a
     /// group has a title, members and a revision that cannot be invented — so a
     /// group we have never seen is [`Error::UnknownGroup`] rather than a stub.
-    async fn edit_group_for_publish(
+    pub(super) async fn edit_group_for_publish(
         &mut self,
         master_key: GroupMasterKeyBytes,
         edit: impl FnOnce(&mut Group),
@@ -4276,7 +4282,7 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
 /// How many times `update_group` rebuilds a change the server refused as stale before
 /// handing the conflict to the caller. Signal-Android allows five; a settings edit that
 /// loses three races in a row is contending with something the user should see.
-const GROUP_UPDATE_CONFLICT_RETRIES: u32 = 3;
+pub(super) const GROUP_UPDATE_CONFLICT_RETRIES: u32 = 3;
 
 /// When an edit starts, for dating what it finds others changed before it. The client
 /// dates the edit's own message itself, usually just before calling, so this is a little
@@ -4332,11 +4338,14 @@ async fn fetch_group<E: std::error::Error>(
 const MAX_BANNED_MEMBERS: usize = 1001;
 
 /// The copy of a group a change is built against.
+#[derive(Default)]
 struct GroupBase {
     revision: u32,
     members: Vec<Aci>,
+    requesting: Vec<Aci>,
     /// Empty for a stored group, which doesn't keep them.
     banned: Vec<BannedMember>,
+    has_link_password: bool,
 }
 
 impl GroupBase {
@@ -4344,7 +4353,9 @@ impl GroupBase {
         Self {
             revision: group.revision,
             members: group.members.iter().map(|m| m.aci).collect(),
+            requesting: group.requesting_members.iter().map(|r| r.aci).collect(),
             banned: Vec::new(),
+            has_link_password: !group.invite_link_password.is_empty(),
         }
     }
 
@@ -4352,7 +4363,13 @@ impl GroupBase {
         Self {
             revision: group.version,
             members: group.members.iter().map(|m| m.aci).collect(),
+            requesting: group
+                .members_pending_admin_approval
+                .iter()
+                .map(|r| r.aci)
+                .collect(),
             banned: group.members_banned.clone(),
+            has_link_password: !group.invite_link_password.is_empty(),
         }
     }
 
@@ -4372,11 +4389,15 @@ fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
     clearing_labels: &[Aci],
     update: &GroupUpdate,
     avatar_path: Option<&str>,
-    version: u32,
+    base: &GroupBase,
     rng: &mut R,
 ) -> Result<group_change::Actions, Error<E>> {
+    let creates_link = !base.has_link_password
+        && update
+            .link_access
+            .is_some_and(|access| access != GroupLinkAccess::Off);
     Ok(group_change::Actions {
-        version,
+        version: base.next_version(),
         modify_title: update
             .title
             .as_deref()
@@ -4405,6 +4426,12 @@ fn group_update_actions<R: Rng + CryptoRng, E: std::error::Error>(
         modify_announcements_only: update
             .announcements_only
             .map(|only| operations.build_modify_announcements_only_action(only)),
+        modify_add_from_invite_link_access: update
+            .link_access
+            .map(|access| operations.build_modify_invite_link_access_action(access.into())),
+        modify_invite_link_password: (update.reset_link || creates_link).then(|| {
+            operations.build_modify_invite_link_password_action(GroupInviteLink::new_password(rng))
+        }),
         ..Default::default()
     })
 }
@@ -4485,7 +4512,25 @@ fn group_members_actions<E: std::error::Error>(
             .delete_members
             .push(operations.build_remove_member_action(*aci)?);
     }
-    let (to_ban, to_unban) = ban_changes(base, self_aci, candidates, &removed);
+    let still_requesting = |acis: &[Aci]| -> Vec<Aci> {
+        acis.iter()
+            .copied()
+            .filter(|aci| base.requesting.contains(aci))
+            .collect()
+    };
+    for aci in still_requesting(&update.approve) {
+        actions
+            .promote_members_pending_admin_approval
+            .push(operations.build_promote_requesting_member_action(aci, Role::Default)?);
+    }
+    let denied = still_requesting(&update.deny);
+    for aci in &denied {
+        actions
+            .delete_members_pending_admin_approval
+            .push(operations.build_remove_requesting_member_action(*aci)?);
+    }
+    let shut_out = [removed, denied].concat();
+    let (to_ban, to_unban) = ban_changes(base, self_aci, candidates, &shut_out);
     for service_id in to_ban {
         actions
             .add_members_banned
@@ -5605,7 +5650,10 @@ mod tests {
             clearing_labels,
             update,
             avatar_path,
-            version,
+            &GroupBase {
+                revision: version - 1,
+                ..Default::default()
+            },
             &mut StdRng::from_os_rng(),
         )
         .unwrap()
@@ -5664,6 +5712,7 @@ mod tests {
                 revision: 4,
                 members: vec![me, removed, promoted],
                 banned: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5699,6 +5748,7 @@ mod tests {
             revision: 4,
             members: vec![],
             banned: vec![banned(already_banned.into(), 0)],
+            ..Default::default()
         };
 
         let (to_ban, to_unban) = ban_changes(&base, me, &[], &[me, removed, already_banned]);
@@ -5719,6 +5769,7 @@ mod tests {
             revision: 4,
             members: vec![me, removed],
             banned: vec![],
+            ..Default::default()
         };
         let removing = |remove| {
             group_members_actions::<std::io::Error>(
@@ -5748,6 +5799,110 @@ mod tests {
     }
 
     #[test]
+    fn answering_requests_lets_in_the_approved_and_bans_the_denied() {
+        let operations = operations();
+        let me = Aci::from(Uuid::from_u128(1));
+        let approved = Aci::from(Uuid::from_u128(2));
+        let denied = Aci::from(Uuid::from_u128(3));
+        let withdrawn = Aci::from(Uuid::from_u128(4));
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+        let base = GroupBase {
+            revision: 4,
+            members: vec![me],
+            requesting: vec![approved, denied],
+            ..Default::default()
+        };
+        let answering = |approve, deny| {
+            group_members_actions::<std::io::Error>(
+                &operations,
+                me,
+                &[],
+                &GroupMembersUpdate {
+                    approve,
+                    deny,
+                    ..Default::default()
+                },
+                &params,
+                &base,
+            )
+        };
+
+        let actions = answering(vec![approved], vec![denied, withdrawn]).unwrap();
+        assert_eq!(
+            actions.promote_members_pending_admin_approval,
+            vec![operations
+                .build_promote_requesting_member_action(approved, Role::Default)
+                .unwrap()]
+        );
+        assert_eq!(
+            actions.delete_members_pending_admin_approval,
+            vec![operations
+                .build_remove_requesting_member_action(denied)
+                .unwrap()]
+        );
+        assert_eq!(
+            actions.add_members_banned,
+            vec![operations
+                .build_add_banned_member_action(denied.into())
+                .unwrap()]
+        );
+        assert!(actions.delete_members.is_empty());
+
+        assert!(matches!(
+            answering(vec![withdrawn], vec![withdrawn]),
+            Err(Error::EmptyGroupMembersUpdate)
+        ));
+    }
+
+    #[test]
+    fn a_link_is_created_once_and_replaced_only_by_a_reset() {
+        let actions = |has_link_password, link_access, reset_link| {
+            group_update_actions::<_, io::Error>(
+                &operations(),
+                &[],
+                &GroupUpdate {
+                    link_access,
+                    reset_link,
+                    ..Default::default()
+                },
+                None,
+                &GroupBase {
+                    has_link_password,
+                    ..Default::default()
+                },
+                &mut StdRng::from_os_rng(),
+            )
+            .unwrap()
+        };
+        let password = |actions: &group_change::Actions| {
+            actions
+                .modify_invite_link_password
+                .as_ref()
+                .map(|action| action.invite_link_password.len())
+        };
+
+        let created = actions(false, Some(GroupLinkAccess::Anyone), false);
+        assert_eq!(password(&created), Some(16));
+        assert_eq!(
+            created
+                .modify_add_from_invite_link_access
+                .map(|a| a.add_from_invite_link_access),
+            Some(i32::from(AccessRequired::Any))
+        );
+        let approval = actions(true, Some(GroupLinkAccess::AdminApproval), false);
+        assert_eq!(password(&approval), None);
+        assert_eq!(
+            password(&actions(false, Some(GroupLinkAccess::Off), false)),
+            None
+        );
+
+        let reset = actions(true, None, true);
+        assert_eq!(password(&reset), Some(16));
+        assert!(reset.modify_add_from_invite_link_access.is_none());
+    }
+
+    #[test]
     fn a_ban_that_does_not_fit_lifts_the_oldest() {
         let me = Aci::from(Uuid::from_u128(1));
         let removed = Aci::from(Uuid::from_u128(2));
@@ -5760,6 +5915,7 @@ mod tests {
                 .rev()
                 .map(|n| banned(id(n), n as u64))
                 .collect(),
+            ..Default::default()
         };
 
         let (to_ban, to_unban) = ban_changes(&base, me, &[], &[removed]);
@@ -5782,6 +5938,7 @@ mod tests {
             revision: 4,
             members: vec![me],
             banned: vec![banned(removed, 0), banned(still_banned, 0)],
+            ..Default::default()
         };
         let candidates = [removed, newcomer].map(|service_id| GroupMemberCandidate {
             service_id,
