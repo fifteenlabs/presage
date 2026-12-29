@@ -5057,14 +5057,14 @@ pub(super) async fn save_message<S: Store>(
                 // NOTE: this needs to happen in the background!
                 let store_inner = store.clone();
                 let websocket_inner = identified_websocket.clone();
-                let data_message_inner = data_message.clone();
+                let timer = timer_for_sender(&thread, &sender, data_message);
                 tokio::spawn(async move {
                     if let Err(error) = upsert_contact_from_profile(
                         store_inner,
                         websocket_inner,
-                        &data_message_inner,
                         sender,
                         profile_key,
+                        timer,
                     )
                     .await
                     {
@@ -5201,9 +5201,9 @@ pub(super) async fn save_message<S: Store>(
 async fn upsert_contact_from_profile<S: Store>(
     mut store: S,
     mut identified_websocket: SignalWebSocket<websocket::Identified>,
-    data_message: &DataMessage,
     sender: ServiceId,
     profile_key: ProfileKey,
+    timer: Option<MessageTimer>,
 ) -> Result<(), Error<<S as Store>::Error>> {
     if store.contact_by_id(&sender).await?.is_none()
         || store
@@ -5222,8 +5222,7 @@ async fn upsert_contact_from_profile<S: Store>(
             };
             let load = async { Ok(store.contact_by_id(&sender).await?) };
             let contact =
-                contact_with_profile(sender_uuid, data_message, profile_key, fetch_name, load)
-                    .await?;
+                contact_with_profile(sender_uuid, profile_key, timer, fetch_name, load).await?;
 
             info!(%sender_uuid, "saved contact on first sight");
 
@@ -5236,13 +5235,33 @@ async fn upsert_contact_from_profile<S: Store>(
     Ok(())
 }
 
+/// The disappearing-message timer a message carries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MessageTimer {
+    seconds: u32,
+    version: Option<u32>,
+}
+
+/// The timer a message sets for our 1:1 chat with its sender. One in a group, or one we
+/// sent from another device, carries the timer of the chat it is in instead.
+fn timer_for_sender(
+    thread: &Thread,
+    sender: &ServiceId,
+    message: &DataMessage,
+) -> Option<MessageTimer> {
+    matches!(thread, Thread::Contact(contact) if contact == sender).then(|| MessageTimer {
+        seconds: message.expire_timer.unwrap_or_default(),
+        version: message.expire_timer_version,
+    })
+}
+
 /// The contact to save once their profile is fetched. It is loaded after the fetch, never
 /// before: a block, mute or archive made while we wait would be undone by the older copy.
 /// Signal-Desktop and Signal-iOS also change only the profile's own fields.
 async fn contact_with_profile<E>(
     uuid: Uuid,
-    data_message: &DataMessage,
     profile_key: ProfileKey,
+    timer: Option<MessageTimer>,
     fetch_name: impl Future<Output = Result<Option<String>, E>>,
     load: impl Future<Output = Result<Option<Contact>, E>>,
 ) -> Result<Contact, E> {
@@ -5259,15 +5278,17 @@ async fn contact_with_profile<E>(
         contact.name = fetched_name;
     }
     contact.profile_key = profile_key.bytes.to_vec();
-    // A newer timer may have been set during the fetch. The version a contact starts at
-    // says nothing about its timer, so it can't make the message's older: chats start at 1.
-    let stored = contact.expire_timer_version;
-    let version = data_message.expire_timer_version.unwrap_or(stored);
-    if version >= stored || stored == default_expire_timer_version() {
-        contact.expire_timer = data_message.expire_timer.unwrap_or_default();
+    if let Some(timer) = timer {
+        // A newer timer may have been set during the fetch. The version a contact starts at
+        // says nothing about its timer, so it can't make the message's older: chats start at 1.
+        let stored = contact.expire_timer_version;
+        let version = timer.version.unwrap_or(stored);
+        if version >= stored || stored == default_expire_timer_version() {
+            contact.expire_timer = timer.seconds;
+        }
+        // Never lower: `Store::update_expire_timer` would let a stale update win later.
+        contact.expire_timer_version = version.max(stored);
     }
-    // Never lower: `Store::update_expire_timer` would let a stale update win later.
-    contact.expire_timer_version = version.max(stored);
     Ok(contact)
 }
 
@@ -5475,7 +5496,7 @@ mod tests {
         };
         let load = async { Ok(stored.lock().unwrap().take()) };
 
-        let contact = contact_with_profile(uuid, &text(), key, fetch_name, load)
+        let contact = contact_with_profile(uuid, key, None, fetch_name, load)
             .await
             .unwrap();
 
@@ -5904,32 +5925,55 @@ mod tests {
             })
         };
         for (stored, incoming, kept) in [
-            (with_timer(7), Some(9), (60, 9)),
-            (with_timer(7), Some(7), (60, 7)),
-            (with_timer(7), Some(2), (30, 7)),
-            (with_timer(7), None, (60, 7)),
+            (with_timer(7), Some(Some(9)), (60, 9)),
+            (with_timer(7), Some(Some(7)), (60, 7)),
+            (with_timer(7), Some(Some(2)), (30, 7)),
+            (with_timer(7), Some(None), (60, 7)),
+            // A message in another chat has none for this one.
+            (with_timer(7), None, (30, 7)),
+            (None, None, (0, 2)),
             // Nothing has set these contacts' timers yet, whatever version they start at.
-            (Some(Contact::minimal(uuid)), Some(1), (60, 2)),
-            (None, Some(1), (60, 2)),
-            (None, None, (60, 2)),
+            (Some(Contact::minimal(uuid)), Some(Some(1)), (60, 2)),
+            (None, Some(Some(1)), (60, 2)),
+            (None, Some(None), (60, 2)),
         ] {
-            let message = DataMessage {
-                expire_timer: Some(60),
-                expire_timer_version: incoming,
-                ..text()
-            };
+            let timer = incoming.map(|version| MessageTimer {
+                seconds: 60,
+                version,
+            });
             let key = ProfileKey::create([7; 32]);
             let fetch_name = async { Ok::<_, ()>(None) };
-            let contact =
-                contact_with_profile(uuid, &message, key, fetch_name, async { Ok(stored) })
-                    .await
-                    .unwrap();
+            let contact = contact_with_profile(uuid, key, timer, fetch_name, async { Ok(stored) })
+                .await
+                .unwrap();
             assert_eq!(
                 (contact.expire_timer, contact.expire_timer_version),
                 kept,
                 "{incoming:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_message_in_our_chat_with_its_sender_sets_their_timer() {
+        let us = ServiceId::Aci(Aci::from(Uuid::from_u128(1)));
+        let them = ServiceId::Aci(Aci::from(Uuid::from_u128(2)));
+        let message = DataMessage {
+            expire_timer: Some(60),
+            expire_timer_version: Some(3),
+            ..text()
+        };
+        let timer = |thread, sender| timer_for_sender(&thread, &sender, &message);
+
+        let direct = Some(MessageTimer {
+            seconds: 60,
+            version: Some(3),
+        });
+        assert_eq!(timer(Thread::Contact(them), them), direct);
+        assert_eq!(timer(Thread::Group([7; 32]), them), None);
+        // Sent by us from another device: to them, then to Note to Self.
+        assert_eq!(timer(Thread::Contact(them), us), None);
+        assert_eq!(timer(Thread::Contact(us), us), direct);
     }
 
     #[tokio::test]
