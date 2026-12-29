@@ -5243,10 +5243,7 @@ pub(super) async fn save_message<S: Store>(
 
 /// The ACI a contact's storage record is kept under, which a PNI doesn't have.
 fn contact_record_aci<E: std::error::Error>(service_id: &ServiceId) -> Result<Aci, Error<E>> {
-    match service_id {
-        ServiceId::Aci(aci) => Ok(*aci),
-        ServiceId::Pni(_) => Err(Error::PniHasNoContactRecord),
-    }
+    service_id.aci().ok_or(Error::PniHasNoContactRecord)
 }
 
 /// Keep the identity key of each PNI another device of ours wrote to, which later proves
