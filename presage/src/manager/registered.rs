@@ -4339,6 +4339,7 @@ struct GroupBase {
     revision: u32,
     members: Vec<Aci>,
     requesting: Vec<Aci>,
+    pending: Vec<ServiceId>,
     /// Empty for a stored group, which doesn't keep them.
     banned: Vec<BannedMember>,
     has_link_password: bool,
@@ -4350,6 +4351,11 @@ impl GroupBase {
             revision: group.revision,
             members: group.members.iter().map(|m| m.aci).collect(),
             requesting: group.requesting_members.iter().map(|r| r.aci).collect(),
+            pending: group
+                .pending_members
+                .iter()
+                .map(|p| p.service_id())
+                .collect(),
             banned: Vec::new(),
             has_link_password: !group.invite_link_password.is_empty(),
         }
@@ -4363,6 +4369,11 @@ impl GroupBase {
                 .members_pending_admin_approval
                 .iter()
                 .map(|r| r.aci)
+                .collect(),
+            pending: group
+                .members_pending_profile_key
+                .iter()
+                .map(|p| p.address)
                 .collect(),
             banned: group.members_banned.clone(),
             has_link_password: !group.invite_link_password.is_empty(),
@@ -4537,7 +4548,8 @@ fn group_members_actions<E: std::error::Error>(
             .delete_members_banned
             .push(operations.build_delete_banned_member_action(service_id)?);
     }
-    for service_id in &update.remove_pending {
+    let still_pending = |id: &&ServiceId| base.pending.contains(id);
+    for service_id in update.remove_pending.iter().filter(still_pending) {
         actions
             .delete_members_pending_profile_key
             .push(operations.build_remove_pending_member_action(*service_id)?);
@@ -5803,6 +5815,46 @@ mod tests {
 
         assert!(matches!(
             removing(vec![gone]),
+            Err(Error::EmptyGroupMembersUpdate)
+        ));
+    }
+
+    #[test]
+    fn an_invitation_already_answered_does_not_keep_the_others_from_being_revoked() {
+        let operations = operations();
+        let [me, pending, answered] =
+            [1, 2, 3].map(|id| ServiceId::from(Aci::from(Uuid::from_u128(id))));
+        let params =
+            ServiceConfiguration::from(SignalServers::Staging).zkgroup_server_public_params;
+        let base = GroupBase {
+            revision: 4,
+            pending: vec![pending],
+            ..Default::default()
+        };
+        let revoking = |remove_pending| {
+            group_members_actions::<std::io::Error>(
+                &operations,
+                me.aci().unwrap(),
+                &[],
+                &GroupMembersUpdate {
+                    remove_pending,
+                    ..Default::default()
+                },
+                &params,
+                &base,
+            )
+        };
+
+        assert_eq!(
+            revoking(vec![answered, pending])
+                .unwrap()
+                .delete_members_pending_profile_key,
+            vec![operations
+                .build_remove_pending_member_action(pending)
+                .unwrap()]
+        );
+        assert!(matches!(
+            revoking(vec![answered]),
             Err(Error::EmptyGroupMembersUpdate)
         ));
     }

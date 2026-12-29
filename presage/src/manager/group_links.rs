@@ -6,7 +6,7 @@ use libsignal_service::{
     },
     prelude::ServiceError,
     proto::{group_change, GroupChange, GroupContextV2},
-    protocol::Aci,
+    protocol::{Aci, ServiceId},
     zkgroup::{
         groups::{GroupMasterKey, GroupSecretParams},
         GroupMasterKeyBytes,
@@ -58,7 +58,7 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     /// Join a group through its invite link, or ask to when an administrator has to
-    /// approve.
+    /// approve. Whoever is invited already accepts the invitation instead of asking.
     ///
     /// Either way the group is stored, and its message request counts as accepted. While
     /// a request waits, the stored group has what the link shows and only this account,
@@ -137,21 +137,20 @@ impl<S: Store> Manager<S, Registered> {
                     (GroupJoin::Joined(context), group)
                 }
             }
-            // Another device may have joined, which the server refuses to do twice.
+            // Another device may have joined, which the server refuses to do twice. It also
+            // refuses a request from someone who is invited.
             Err(Error::ServiceError(ServiceError::GroupChangeRejected { message })) => {
-                match fetch_newest_group::<S::Error>(
+                let presentation =
+                    operations.create_member_presentation(&server_public_params, &credential);
+                accept_invitation(
                     &mut groups_manager,
                     master_key,
                     stored,
                     self_aci,
+                    presentation,
                 )
                 .await?
-                {
-                    Newest::State(group) if group.is_member(self_aci) => {
-                        (GroupJoin::AlreadyMember, group)
-                    }
-                    _ => return Err(ServiceError::GroupChangeRejected { message }.into()),
-                }
+                .ok_or(ServiceError::GroupChangeRejected { message })?
             }
             Err(error) => return Err(error),
         };
@@ -168,8 +167,9 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Withdraw a request to join a group.
     ///
-    /// `None` when there was none any more; otherwise the context is the caller's to
-    /// send, as for [`join_group_by_link`](Self::join_group_by_link).
+    /// `None` when there was none any more, because an administrator has answered it: the
+    /// stored group then becomes what the server says it is. Otherwise the context is the
+    /// caller's to send, as for [`join_group_by_link`](Self::join_group_by_link).
     pub async fn cancel_group_join_request(
         &mut self,
         master_key_bytes: &GroupMasterKeyBytes,
@@ -188,7 +188,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
 
         let _moving = progress.moving(master_key_bytes).await;
-        let (info, change) = change_through_link(&mut groups_manager, link, |info| {
+        let withdrawn = change_through_link(&mut groups_manager, link, |info| {
             if !info.pending_admin_approval {
                 return Ok(None);
             }
@@ -200,15 +200,40 @@ impl<S: Store> Manager<S, Registered> {
                 ..Default::default()
             }))
         })
-        .await?;
+        .await;
 
-        let context =
-            change.map(|change| group_context(master_key_bytes, info.version + 1, &change));
-        if let Some(mut group) = load_group(&self.store, *master_key_bytes).await {
-            group.requesting_members.retain(|r| r.aci != self_aci);
-            if let Some(revision) = context.as_ref().and_then(|context| context.revision) {
-                group.revision = group.revision.max(revision);
+        let stored = load_group(&self.store, *master_key_bytes).await;
+        let (context, group) = match withdrawn {
+            Ok((info, Some(change))) => {
+                let revision = info.version + 1;
+                let group = stored.map(|mut group| {
+                    group.revision = group.revision.max(revision);
+                    group
+                });
+                (
+                    Some(group_context(master_key_bytes, revision, &change)),
+                    group,
+                )
             }
+            // The link is refused to whoever was denied, as they are banned.
+            Ok((_, None)) | Err(Error::GroupLinkNotActive) => match fetch_newest_group::<S::Error>(
+                &mut groups_manager,
+                *master_key_bytes,
+                stored,
+                self_aci,
+            )
+            .await?
+            {
+                Newest::State(group) => {
+                    save_newest(&self.store, &progress, *master_key_bytes, group).await?;
+                    return Ok(None);
+                }
+                Newest::Refused(group) => (None, group),
+            },
+            Err(error) => return Err(error),
+        };
+        if let Some(mut group) = group {
+            group.requesting_members.retain(|r| r.aci != self_aci);
             self.store.save_group(*master_key_bytes, group).await?;
         }
         Ok(context)
@@ -266,6 +291,87 @@ async fn change_through_link<E: std::error::Error>(
     }
 }
 
+/// Joins a group this account is invited to. `None` when it is neither invited nor a
+/// member.
+async fn accept_invitation<E: std::error::Error>(
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    master_key: GroupMasterKeyBytes,
+    stored: Option<Group>,
+    self_aci: Aci,
+    presentation: Vec<u8>,
+) -> Result<Option<(GroupJoin, Group)>, Error<E>> {
+    let mut csprng = StdRng::from_os_rng();
+    let mut conflicts = 0;
+    loop {
+        let newest =
+            fetch_newest_group::<E>(groups_manager, master_key, stored.clone(), self_aci).await?;
+        let Newest::State(group) = newest else {
+            return Ok(None);
+        };
+        if group.is_member(self_aci) {
+            return Ok(Some((GroupJoin::AlreadyMember, group)));
+        }
+        if !group.is_pending(ServiceId::from(self_aci)) {
+            return Ok(None);
+        }
+        let revision = group.revision + 1;
+        match groups_manager
+            .patch_group(
+                &mut csprng,
+                &master_key,
+                accept_actions(revision, presentation.clone()),
+            )
+            .await
+        {
+            Ok(change) => {
+                let joined = GroupJoin::Joined(group_context(&master_key, revision, &change));
+                return Ok(Some((joined, accepted(group, revision, self_aci))));
+            }
+            Err(ServiceError::GroupChangeConflict) if conflicts < GROUP_UPDATE_CONFLICT_RETRIES => {
+                conflicts += 1;
+                debug!("the group moved under accepting its invitation; trying again");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// The server reads the account and its profile key from the presentation, and refuses
+/// an action that names them too.
+fn accept_actions(version: u32, presentation: Vec<u8>) -> group_change::Actions {
+    group_change::Actions {
+        version,
+        promote_members_pending_profile_key: vec![
+            group_change::actions::PromoteMemberPendingProfileKeyAction {
+                presentation,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+/// The group once its invitation is accepted, in the role the invitation gave.
+fn accepted(mut group: Group, revision: u32, self_aci: Aci) -> Group {
+    let own = ServiceId::from(self_aci);
+    let role = group
+        .pending_members
+        .iter()
+        .find(|p| p.service_id() == own)
+        .map_or(Role::Default, |p| p.role);
+    group.pending_members.retain(|p| p.service_id() != own);
+    group.members.push(Member {
+        aci: self_aci,
+        role,
+        profile_key: None,
+        joined_at_revision: revision,
+        label: None,
+        label_emoji: None,
+    });
+    group.revision = revision;
+    group
+}
+
 /// The group as its link shows it, with this account asking to join: all the server
 /// tells until an administrator approves.
 fn placeholder(
@@ -316,6 +422,40 @@ mod tests {
     use libsignal_service::prelude::Uuid;
 
     use super::*;
+    use crate::model::groups::PendingMember;
+
+    #[test]
+    fn accepting_an_invitation_makes_a_member_in_the_role_it_gave() {
+        let [me, other] = [1, 2].map(|id| Aci::from(Uuid::from_u128(id)));
+        let invited = |aci: Aci, role| PendingMember {
+            uuid: aci.into(),
+            service_id_type: Default::default(),
+            role,
+            added_by_aci: other,
+            timestamp: 0,
+        };
+        let group = Group {
+            revision: 4,
+            pending_members: vec![
+                invited(me, Role::Administrator),
+                invited(other, Role::Default),
+            ],
+            ..Default::default()
+        };
+
+        let joined = accepted(group, 5, me);
+
+        assert_eq!(joined.revision, 5);
+        assert!(joined.is_admin(me));
+        assert!(!joined.is_pending(me.into()) && joined.is_pending(other.into()));
+
+        let actions = accept_actions(5, vec![9]);
+        let [action] = &actions.promote_members_pending_profile_key[..] else {
+            panic!("one invitation is accepted");
+        };
+        assert_eq!((actions.version, &action.presentation), (5, &vec![9]));
+        assert!(action.user_id.is_empty() && action.profile_key.is_empty());
+    }
 
     #[test]
     fn a_group_asked_to_join_shows_what_the_link_does_and_waits() {
