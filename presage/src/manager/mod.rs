@@ -17,7 +17,7 @@ pub use self::chat_responses::{ChatNotice, ChatNotices, GroupNotices};
 pub use self::confirmation::Confirmation;
 pub use self::linking::Linking;
 pub use self::registered::{
-    AttachmentDownloadProgress, Registered, RegistrationData, RegistrationType,
+    AttachmentDownloadProgress, Registered, RegistrationData, RegistrationType, ReportedMessage,
     LONG_TEXT_CONTENT_TYPE,
 };
 pub use self::registration::{Registration, RegistrationOptions};
