@@ -43,8 +43,8 @@ use libsignal_service::{
         StorageRecord, SyncMessage,
     },
     protocol::{
-        Aci, CiphertextMessageType, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId,
-        ServiceIdKind, Username,
+        Aci, CiphertextMessageType, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate,
+        ServiceId, ServiceIdKind, SignalProtocolError, Username,
     },
     provisioning::{ProvisioningError, ProvisioningSecrets},
     push_service::linking::{TransferArchiveError, TransferArchiveResult},
@@ -2014,6 +2014,15 @@ impl<S: Store> Manager<S, Registered> {
                                         continue;
                                     }
 
+                                    if let Err(error) = save_pni_identities(
+                                        &mut state.store.aci_protocol_store(),
+                                        &content.body,
+                                    )
+                                    .await
+                                    {
+                                        error!(%error, "error saving the identity key of a PNI");
+                                    }
+
                                     if let Err(error) = save_message(
                                         &mut state.store,
                                         &mut state.identified_websocket,
@@ -2427,6 +2436,9 @@ impl<S: Store> Manager<S, Registered> {
         thread: &Thread,
         archived: bool,
     ) -> Result<(), Error<S::Error>> {
+        if let Thread::Contact(service_id) = thread {
+            contact_record_aci(service_id)?;
+        }
         if archived {
             self.edit_account_for_publish(|state| state.unpin(thread))
                 .await?;
@@ -2546,7 +2558,8 @@ impl<S: Store> Manager<S, Registered> {
     ///
     /// Note to Self has no `ContactRecord`: Android flags one for its own
     /// account as invalid, so editing it is
-    /// [`Error::NoteToSelfHasNoContactRecord`].
+    /// [`Error::NoteToSelfHasNoContactRecord`]. A PNI has none either:
+    /// [`Error::PniHasNoContactRecord`].
     async fn edit_contact_for_publish(
         &mut self,
         service_id: &ServiceId,
@@ -2555,9 +2568,10 @@ impl<S: Store> Manager<S, Registered> {
         if self.is_note_to_self(service_id) {
             return Err(Error::NoteToSelfHasNoContactRecord);
         }
+        let aci = contact_record_aci(service_id)?;
         let mut contact = match self.store.contact_by_id(service_id).await? {
             Some(contact) => contact,
-            None => Contact::minimal(service_id.raw_uuid()),
+            None => Contact::minimal(aci.into()),
         };
         edit(&mut contact);
         self.store.save_contact(&contact).await?;
@@ -5227,6 +5241,50 @@ pub(super) async fn save_message<S: Store>(
     Ok(())
 }
 
+/// The ACI a contact's storage record is kept under, which a PNI doesn't have.
+fn contact_record_aci<E: std::error::Error>(service_id: &ServiceId) -> Result<Aci, Error<E>> {
+    match service_id {
+        ServiceId::Aci(aci) => Ok(*aci),
+        ServiceId::Pni(_) => Err(Error::PniHasNoContactRecord),
+    }
+}
+
+/// Keep the identity key of each PNI another device of ours wrote to, which later proves
+/// that an ACI belongs to the same person. As on Signal-Desktop, a key we hold already stays.
+async fn save_pni_identities(
+    store: &mut impl IdentityKeyStore,
+    body: &ContentBody,
+) -> Result<(), SignalProtocolError> {
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(SyncContent::Sent(sent)),
+        ..
+    }) = body
+    else {
+        return Ok(());
+    };
+    for status in &sent.unidentified_status {
+        let (Some(ServiceId::Pni(pni)), Some(key)) = (
+            status.parse_destination_service_id(),
+            status.destination_pni_identity_key.as_deref(),
+        ) else {
+            continue;
+        };
+        let key = match IdentityKey::decode(key) {
+            Ok(key) => key,
+            Err(error) => {
+                warn!(%error, "ignoring an invalid PNI identity key");
+                continue;
+            }
+        };
+        let address =
+            ProtocolAddress::new(ServiceId::Pni(pni).service_id_string(), *DEFAULT_DEVICE_ID);
+        if store.get_identity(&address).await?.is_none() {
+            store.save_identity(&address, &key).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn upsert_contact_from_profile<S: Store>(
     mut store: S,
     mut identified_websocket: SignalWebSocket<websocket::Identified>,
@@ -6397,6 +6455,71 @@ mod tests {
             });
             stamp_group_context(&mut body, &GROUP, 5);
             assert_eq!(context(&body), Some(&change));
+        }
+    }
+
+    mod pni_identities {
+        use super::*;
+        use libsignal_service::protocol::{IdentityKeyPair, InMemIdentityKeyStore};
+        use sync_message::sent::UnidentifiedDeliveryStatus;
+
+        fn key() -> IdentityKey {
+            *IdentityKeyPair::generate(&mut rng()).identity_key()
+        }
+
+        fn sent_to(recipient: ServiceId, key: Vec<u8>) -> ContentBody {
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(sync_message::Sent {
+                    unidentified_status: vec![UnidentifiedDeliveryStatus {
+                        destination_service_id_binary: Some(recipient.service_id_binary()),
+                        destination_pni_identity_key: Some(key),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        }
+
+        async fn stored(store: &InMemIdentityKeyStore, id: ServiceId) -> Option<IdentityKey> {
+            let address = ProtocolAddress::new(id.service_id_string(), *DEFAULT_DEVICE_ID);
+            store.get_identity(&address).await.unwrap()
+        }
+
+        #[test]
+        fn a_pni_has_no_contact_record_to_mute_block_or_archive() {
+            let uuid = Uuid::from_u128(1);
+            let aci = Aci::from(uuid);
+            let found = contact_record_aci::<std::io::Error>(&aci.into());
+            assert!(matches!(found, Ok(found) if found == aci));
+            let refused = contact_record_aci::<std::io::Error>(&ServiceId::Pni(uuid.into()));
+            assert!(matches!(refused, Err(Error::PniHasNoContactRecord)));
+        }
+
+        #[tokio::test]
+        async fn the_first_key_of_a_pni_is_kept_and_nothing_else_is() {
+            let mut store = InMemIdentityKeyStore::new(IdentityKeyPair::generate(&mut rng()), 1);
+            let uuid = Uuid::from_u128(1);
+            let pni = ServiceId::Pni(uuid.into());
+            let aci = ServiceId::Aci(uuid.into());
+            let (first, second) = (key(), key());
+
+            for body in [
+                sent_to(aci, first.serialize().into()),
+                sent_to(pni, vec![1, 2, 3]),
+            ] {
+                save_pni_identities(&mut store, &body).await.unwrap();
+            }
+            assert_eq!(stored(&store, aci).await, None);
+            assert_eq!(stored(&store, pni).await, None);
+
+            for key in [first, second] {
+                save_pni_identities(&mut store, &sent_to(pni, key.serialize().into()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(stored(&store, pni).await, Some(first));
+            assert_eq!(stored(&store, aci).await, None);
         }
     }
 
