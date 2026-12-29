@@ -8,7 +8,8 @@ use libsignal_service::{
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
 
-const fn default_expire_timer_version() -> u32 {
+/// The timer version of a contact nothing has set a timer for yet.
+pub(crate) const fn default_expire_timer_version() -> u32 {
     2
 }
 

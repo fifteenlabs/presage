@@ -86,7 +86,7 @@ use crate::backup::{
 };
 use crate::model::account::{AccountChatState, LinkedPrivacy};
 use crate::model::calls::{extract_call_event, CallPeer};
-use crate::model::contacts::Contact;
+use crate::model::contacts::{default_expire_timer_version, Contact};
 use crate::model::profile::{AvatarEdit, ProfileEdit};
 use crate::serde::serde_profile_key;
 // Imported by name because `storage_record` in this module already refers to
@@ -5220,7 +5220,7 @@ async fn upsert_contact_from_profile<S: Store>(
                 let profile = ProfileCipher::new(profile_key).decrypt(encrypted_profile)?;
                 Ok::<_, Error<S::Error>>(profile.name.map(|name| name.to_string()))
             };
-            let load = || async { Ok(store.contact_by_id(&sender).await?) };
+            let load = async { Ok(store.contact_by_id(&sender).await?) };
             let contact =
                 contact_with_profile(sender_uuid, data_message, profile_key, fetch_name, load)
                     .await?;
@@ -5239,18 +5239,15 @@ async fn upsert_contact_from_profile<S: Store>(
 /// The contact to save once their profile is fetched. It is loaded after the fetch, never
 /// before: a block, mute or archive made while we wait would be undone by the older copy.
 /// Signal-Desktop and Signal-iOS also change only the profile's own fields.
-async fn contact_with_profile<E, F>(
+async fn contact_with_profile<E>(
     uuid: Uuid,
     data_message: &DataMessage,
     profile_key: ProfileKey,
     fetch_name: impl Future<Output = Result<Option<String>, E>>,
-    load: impl FnOnce() -> F,
-) -> Result<Contact, E>
-where
-    F: Future<Output = Result<Option<Contact>, E>>,
-{
+    load: impl Future<Output = Result<Option<Contact>, E>>,
+) -> Result<Contact, E> {
     let fetched_name = fetch_name.await?.unwrap_or_default();
-    let mut contact = load().await?.unwrap_or_else(|| Contact::minimal(uuid));
+    let mut contact = load.await?.unwrap_or_else(|| Contact::minimal(uuid));
 
     // A profile with no name says nothing about what this contact is called:
     // the profile name proper lives in `signal_profiles` (written by
@@ -5262,17 +5259,15 @@ where
         contact.name = fetched_name;
     }
     contact.profile_key = profile_key.bytes.to_vec();
-    // A newer timer may have been set during the fetch.
-    if data_message
-        .expire_timer_version
-        .is_none_or(|version| version >= contact.expire_timer_version)
-    {
+    // A newer timer may have been set during the fetch. The version a contact starts at
+    // says nothing about its timer, so it can't make the message's older: chats start at 1.
+    let stored = contact.expire_timer_version;
+    let version = data_message.expire_timer_version.unwrap_or(stored);
+    if version >= stored || stored == default_expire_timer_version() {
         contact.expire_timer = data_message.expire_timer.unwrap_or_default();
     }
-    contact.expire_timer_version = merged_expire_timer_version(
-        data_message.expire_timer_version,
-        contact.expire_timer_version,
-    );
+    // Never lower: `Store::update_expire_timer` would let a stale update win later.
+    contact.expire_timer_version = version.max(stored);
     Ok(contact)
 }
 
@@ -5431,21 +5426,6 @@ fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// The `expire_timer_version` to keep after a first-sight profile fetch: the incoming one
-/// when it is newer, otherwise whatever is already stored. Never lower than `stored`.
-///
-/// `Store::update_expire_timer` resolves conflicts with `version <= current_version`, so
-/// writing a smaller number here lets a stale update win later. Signal-Desktop hands the
-/// incoming version straight to its version-gated setter (`handleDataMessage`) rather than
-/// substituting a default; presage defaulted an absent version to 1, which downgraded every
-/// contact whose stored version had already moved past it.
-fn merged_expire_timer_version(incoming: Option<u32>, stored: u32) -> u32 {
-    match incoming {
-        Some(incoming) => incoming.max(stored),
-        None => stored,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5482,41 +5462,27 @@ mod tests {
     async fn changes_made_while_a_profile_is_fetched_are_kept() {
         let uuid = Uuid::from_u128(1);
         let key = ProfileKey::create([7; 32]);
-        let message = DataMessage {
-            expire_timer: Some(60),
-            expire_timer_version: Some(3),
-            ..text()
+        let stored = std::sync::Mutex::new(Some(Contact::minimal(uuid)));
+        let fetch_name = async {
+            tokio::task::yield_now().await;
+            *stored.lock().unwrap() = Some(Contact {
+                blocked: true,
+                archived: true,
+                muted_until_timestamp: 5,
+                ..Contact::minimal(uuid)
+            });
+            Ok::<_, ()>(Some("Ana".to_string()))
         };
-        // Once for someone we had, once for someone new.
-        for before in [Some(Contact::minimal(uuid)), None] {
-            let stored = std::sync::Mutex::new(before);
-            let fetch_name = async {
-                tokio::task::yield_now().await;
-                *stored.lock().unwrap() = Some(Contact {
-                    blocked: true,
-                    archived: true,
-                    muted_until_timestamp: 5,
-                    expire_timer: 30,
-                    expire_timer_version: 4,
-                    ..Contact::minimal(uuid)
-                });
-                Ok::<_, ()>(Some("Ana".to_string()))
-            };
-            let load = || async { Ok(stored.lock().unwrap().take()) };
+        let load = async { Ok(stored.lock().unwrap().take()) };
 
-            let contact = contact_with_profile(uuid, &message, key, fetch_name, load)
-                .await
-                .unwrap();
+        let contact = contact_with_profile(uuid, &text(), key, fetch_name, load)
+            .await
+            .unwrap();
 
-            assert!(contact.blocked && contact.archived);
-            assert_eq!(contact.muted_until_timestamp, 5);
-            assert_eq!(
-                (contact.expire_timer, contact.expire_timer_version),
-                (30, 4)
-            );
-            assert_eq!(contact.name, "Ana");
-            assert_eq!(contact.profile_key, key.bytes.to_vec());
-        }
+        assert!(contact.blocked && contact.archived);
+        assert_eq!(contact.muted_until_timestamp, 5);
+        assert_eq!(contact.name, "Ana");
+        assert_eq!(contact.profile_key, key.bytes.to_vec());
     }
 
     fn edit(message: DataMessage) -> ContentBody {
@@ -5927,22 +5893,43 @@ mod tests {
         assert!(cleared.label_emoji.is_empty());
     }
 
-    #[test]
-    fn newer_expire_timer_version_wins() {
-        assert_eq!(merged_expire_timer_version(Some(9), 4), 9);
-    }
-
-    #[test]
-    fn stale_expire_timer_version_is_ignored() {
-        // The downgrade that broke `update_expire_timer`'s `version <= current_version`
-        // conflict resolution: a later stale update would have been accepted over this.
-        assert_eq!(merged_expire_timer_version(Some(2), 7), 7);
-    }
-
-    #[test]
-    fn absent_expire_timer_version_leaves_the_stored_one() {
-        // Previously defaulted to 1, clobbering whatever the contact had reached.
-        assert_eq!(merged_expire_timer_version(None, 7), 7);
+    #[tokio::test]
+    async fn a_message_only_sets_a_timer_that_is_not_older() {
+        let uuid = Uuid::from_u128(1);
+        let with_timer = |version| {
+            Some(Contact {
+                expire_timer: 30,
+                expire_timer_version: version,
+                ..Contact::minimal(uuid)
+            })
+        };
+        for (stored, incoming, kept) in [
+            (with_timer(7), Some(9), (60, 9)),
+            (with_timer(7), Some(7), (60, 7)),
+            (with_timer(7), Some(2), (30, 7)),
+            (with_timer(7), None, (60, 7)),
+            // Nothing has set these contacts' timers yet, whatever version they start at.
+            (Some(Contact::minimal(uuid)), Some(1), (60, 2)),
+            (None, Some(1), (60, 2)),
+            (None, None, (60, 2)),
+        ] {
+            let message = DataMessage {
+                expire_timer: Some(60),
+                expire_timer_version: incoming,
+                ..text()
+            };
+            let key = ProfileKey::create([7; 32]);
+            let fetch_name = async { Ok::<_, ()>(None) };
+            let contact =
+                contact_with_profile(uuid, &message, key, fetch_name, async { Ok(stored) })
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (contact.expire_timer, contact.expire_timer_version),
+                kept,
+                "{incoming:?}"
+            );
+        }
     }
 
     #[tokio::test]
