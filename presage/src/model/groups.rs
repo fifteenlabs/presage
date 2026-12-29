@@ -211,6 +211,24 @@ impl Group {
         self.requesting_members.iter().any(|r| r.aci == aci)
     }
 
+    /// Changes from a blocked group are dropped, so after an unblock the stored
+    /// copy may be behind and has to be fetched again.
+    pub(crate) fn set_blocked(&mut self, blocked: bool) {
+        self.needs_hydration |= self.blocked && !blocked;
+        self.blocked = blocked;
+    }
+
+    /// The invitation leaving would withdraw. As on Signal-Desktop, a member
+    /// leaves as one, whatever else their phone number was invited by.
+    pub(crate) fn own_invitation(&self, self_aci: Aci, self_pni: Pni) -> Option<ServiceId> {
+        let (aci, pni) = (ServiceId::from(self_aci), ServiceId::from(self_pni));
+        if self.is_pending(aci) {
+            Some(aci)
+        } else {
+            (!self.is_member(self_aci) && self.is_pending(pni)).then_some(pni)
+        }
+    }
+
     /// Whether this account is still in the group, as a member or an invitee.
     /// Leaving, or being removed, is what makes this false — there is no flag.
     pub fn is_active(&self, self_aci: Aci) -> bool {
@@ -633,6 +651,42 @@ pub(crate) mod tests {
         });
         assert!(group.is_active(me));
         assert!(!group.is_member(me));
+    }
+
+    #[test]
+    fn a_member_leaves_as_one_and_an_invitee_as_whoever_was_invited() {
+        let (me, number) = (
+            Aci::from(Uuid::from_u128(9)),
+            Pni::from(Uuid::from_u128(10)),
+        );
+        let invited = |uuid, service_id_type| PendingMember {
+            uuid,
+            service_id_type,
+            role: Role::Default,
+            added_by_aci: Aci::from(Uuid::from_u128(1)),
+            timestamp: 0,
+        };
+        let mut group: Group = server_group(1).into();
+        assert_eq!(group.own_invitation(me, number), None);
+
+        group
+            .pending_members
+            .push(invited(number.into(), ServiceIdType::PhoneNumberIdentity));
+        assert_eq!(group.own_invitation(me, number), Some(number.into()));
+
+        group
+            .pending_members
+            .push(invited(me.into(), ServiceIdType::AccountIdentity));
+        assert_eq!(group.own_invitation(me, number), Some(me.into()));
+    }
+
+    #[test]
+    fn only_an_unblock_asks_for_the_group_again() {
+        let mut group: Group = server_group(1).into();
+        for (blocked, stale) in [(false, false), (true, false), (false, true)] {
+            group.set_blocked(blocked);
+            assert_eq!((group.blocked, group.needs_hydration), (blocked, stale));
+        }
     }
 
     #[test]

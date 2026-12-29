@@ -2,8 +2,8 @@
 //!
 //! The storage service carries the same state, so what is applied here is not
 //! marked as owing it a write: it only takes effect sooner, and the next storage
-//! sync corrects it if it was wrong. It goes into the contact's stored record
-//! too: what a contact owes is where the two differ, so a mute still waiting to
+//! sync corrects it if it was wrong. It goes into the chat's stored record too:
+//! what a chat owes is where the two differ, so a mute still waiting to
 //! be published would otherwise take this along as if it were made here.
 
 use std::{collections::HashSet, time::Duration};
@@ -30,16 +30,19 @@ use tracing::{debug, warn};
 use super::group_updates::QueueProgress;
 use crate::{
     model::{contacts::Contact, groups::Group},
-    storage_record::{set_contact_blocked, set_contact_whitelisted, StorageRecordEditError},
+    storage_record::{
+        set_contact_blocked, set_contact_whitelisted, set_group_blocked, set_group_whitelisted,
+        StorageRecordEditError,
+    },
     store::Store,
 };
 
-/// Something another of our devices did to a one-to-one chat, to show in it.
+/// Something another of our devices did to a chat, to show in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatNotice {
     Blocked,
     Unblocked,
-    /// A message request was accepted from someone who wasn't blocked.
+    /// A message request was accepted in a chat that wasn't blocked.
     Accepted,
     ReportedSpam,
 }
@@ -55,6 +58,14 @@ impl ChatNotice {
 }
 
 pub type ChatNotices = Vec<(Aci, ChatNotice)>;
+
+pub type GroupNotices = Vec<(GroupMasterKeyBytes, ChatNotice)>;
+
+#[derive(Debug, Default)]
+pub(super) struct ChatChanges {
+    pub(super) notices: ChatNotices,
+    pub(super) groups: GroupNotices,
+}
 
 /// How long a message may have waited on the server and still change state.
 /// After that the storage service has it, and possibly something newer.
@@ -91,7 +102,7 @@ impl Standing {
         }
     }
 
-    fn of_group(group: &Group) -> Self {
+    pub(super) fn of_group(group: &Group) -> Self {
         Self {
             blocked: group.blocked,
             whitelisted: group.whitelisted,
@@ -103,9 +114,19 @@ impl Standing {
         set_contact_whitelisted(&record, self.whitelisted)
     }
 
+    fn in_group_record(self, record: &[u8]) -> Result<Vec<u8>, StorageRecordEditError> {
+        let record = set_group_blocked(record, self.blocked)?;
+        set_group_whitelisted(&record, self.whitelisted)
+    }
+
     pub(super) fn apply_to(self, contact: &mut Contact) {
         contact.blocked = self.blocked;
         contact.whitelisted = self.whitelisted;
+    }
+
+    pub(super) fn apply_to_group(self, group: &mut Group) {
+        group.set_blocked(self.blocked);
+        group.whitelisted = self.whitelisted;
     }
 }
 
@@ -116,7 +137,7 @@ pub(super) async fn apply_chat_response<S: Store>(
     progress: &QueueProgress,
     content: &Content,
     own_aci: Aci,
-) -> Option<ChatNotices> {
+) -> Option<ChatChanges> {
     let ContentBody::SynchronizeMessage(SyncMessage {
         content: Some(sync),
         ..
@@ -132,7 +153,7 @@ pub(super) async fn apply_chat_response<S: Store>(
         SyncContent::Blocked(list) => {
             if !trusts_list(metadata) {
                 debug!("leaving a blocked list to the storage service");
-                return Some(Vec::new());
+                return Some(ChatChanges::default());
             }
             apply_list(store, progress, list, own_aci).await
         }
@@ -140,7 +161,7 @@ pub(super) async fn apply_chat_response<S: Store>(
     };
     Some(result.unwrap_or_else(|error| {
         warn!(%error, "could not apply a chat response; the storage service will carry it");
-        Vec::new()
+        ChatChanges::default()
     }))
 }
 
@@ -193,10 +214,10 @@ async fn apply_response<S: Store>(
     response: &MessageRequestResponse,
     own_aci: Aci,
     queued: bool,
-) -> Result<ChatNotices, S::ContentsStoreError> {
+) -> Result<ChatChanges, S::ContentsStoreError> {
     if let Some(aci) = response.parse_thread_aci() {
         if aci == own_aci {
-            return Ok(Vec::new());
+            return Ok(ChatChanges::default());
         }
         let mut notices = Vec::new();
         change_contact(store, aci, |now| {
@@ -205,20 +226,29 @@ async fn apply_response<S: Store>(
             next
         })
         .await?;
-        return Ok(notices.into_iter().map(|notice| (aci, notice)).collect());
+        return Ok(ChatChanges {
+            notices: notices.into_iter().map(|notice| (aci, notice)).collect(),
+            groups: Vec::new(),
+        });
     }
 
     let Ok(group_id) = <[u8; 32]>::try_from(response.group_id()) else {
-        return Ok(Vec::new());
+        return Ok(ChatChanges::default());
     };
     let Some(master_key) = store.group_by_group_id(&group_id).await? else {
-        return Ok(Vec::new());
+        return Ok(ChatChanges::default());
     };
-    change_group(store, progress, master_key, |now| {
-        respond(now, response.r#type(), queued).0
+    let answer = |now| respond(now, response.r#type(), queued);
+    let changed = change_group(store, progress, master_key, |now| answer(now).0).await?;
+    Ok(ChatChanges {
+        notices: Vec::new(),
+        groups: changed
+            .map(|(was, _)| answer(was).1)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|notice| (master_key, notice))
+            .collect(),
     })
-    .await?;
-    Ok(Vec::new())
 }
 
 /// Reads the contact right before saving it, so little else can change it in
@@ -254,31 +284,42 @@ async fn change_contact<S: Store>(
 /// Reads the group again once nothing else is moving it, so an older copy is
 /// never saved over a newer one. A change that does nothing doesn't wait for
 /// that: an edit can hold the receive loop up for as long as its requests take.
+/// Returns what the group was and what it is now, `None` for an unknown group.
 async fn change_group<S: Store>(
     store: &mut S,
     progress: &QueueProgress,
     master_key: GroupMasterKeyBytes,
     change: impl Fn(Standing) -> Standing,
-) -> Result<(), S::ContentsStoreError> {
-    let stays = store.group(master_key).await?.is_none_or(|group| {
-        let now = Standing::of_group(&group);
-        change(now) == now
-    });
-    if stays {
-        return Ok(());
+) -> Result<Option<(Standing, Standing)>, S::ContentsStoreError> {
+    let Some(group) = store.group(master_key).await? else {
+        return Ok(None);
+    };
+    let now = Standing::of_group(&group);
+    if change(now) == now {
+        return Ok(Some((now, now)));
     }
     let _moving = progress.moving(&master_key).await;
     let Some(mut group) = store.group(master_key).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let now = Standing::of_group(&group);
     let next = change(now);
     if next != now {
-        group.blocked = next.blocked;
-        group.whitelisted = next.whitelisted;
+        next.apply_to_group(&mut group);
         store.save_group(master_key, group).await?;
+        if let Some(mut identity) = store.group_storage_identity(master_key).await? {
+            match next.in_group_record(&identity.record) {
+                Ok(record) => {
+                    identity.record = record;
+                    store
+                        .save_group_storage_identity(master_key, &identity)
+                        .await?;
+                }
+                Err(error) => warn!(%error, "could not update a group's stored record"),
+            }
+        }
     }
-    Ok(())
+    Ok(Some((now, next)))
 }
 
 async fn apply_list<S: Store>(
@@ -286,19 +327,21 @@ async fn apply_list<S: Store>(
     progress: &QueueProgress,
     list: &Blocked,
     own_aci: Aci,
-) -> Result<ChatNotices, S::ContentsStoreError> {
+) -> Result<ChatChanges, S::ContentsStoreError> {
     let Some(listed) = Listed::read(list) else {
         warn!("ignoring a blocked list with a malformed entry");
-        return Ok(Vec::new());
+        return Ok(ChatChanges::default());
     };
     let contacts = store.contacts().await?.collect::<Result<Vec<_>, _>>()?;
     let groups = store.groups().await?.collect::<Result<Vec<_>, _>>()?;
 
-    let mut notices = Vec::new();
+    let mut changes = ChatChanges::default();
     for (uuid, blocked) in changed_contacts(contacts, listed.acis, &listed.numbers, own_aci) {
         let aci = Aci::from(uuid);
         match change_contact(store, aci, |now| now.after_list(blocked)).await {
-            Ok(()) => notices.push((aci, ChatNotice::from_blocked(blocked))),
+            Ok(()) => changes
+                .notices
+                .push((aci, ChatNotice::from_blocked(blocked))),
             Err(error) => warn!(%error, "could not apply a blocked list to a contact"),
         }
     }
@@ -306,12 +349,16 @@ async fn apply_list<S: Store>(
         let blocked = listed.group_ids.contains(&group_id(master_key));
         if group.blocked != blocked {
             let change = |now: Standing| now.after_list(blocked);
-            if let Err(error) = change_group(store, progress, master_key, change).await {
-                warn!(%error, "could not apply a blocked list to a group");
+            match change_group(store, progress, master_key, change).await {
+                Ok(Some((was, now))) if was.blocked != now.blocked => changes
+                    .groups
+                    .push((master_key, ChatNotice::from_blocked(now.blocked))),
+                Ok(_) => {}
+                Err(error) => warn!(%error, "could not apply a blocked list to a group"),
             }
         }
     }
-    Ok(notices)
+    Ok(changes)
 }
 
 /// Who a `Blocked` list names.
@@ -408,7 +455,7 @@ mod tests {
         proto::{
             storage_record::Record,
             sync_message::blocked::{BlockedAci, BlockedE164, BlockedGroup},
-            ContactRecord, StorageRecord,
+            ContactRecord, GroupV2Record, StorageRecord,
         },
     };
 
@@ -564,6 +611,25 @@ mod tests {
         };
         assert!(contact.blocked && !contact.whitelisted);
         assert_eq!(contact.muted_until_timestamp, 7);
+    }
+
+    #[test]
+    fn a_stored_group_record_takes_the_change_and_keeps_the_rest() {
+        let record = StorageRecord {
+            record: Some(Record::GroupV2(GroupV2Record {
+                whitelisted: true,
+                muted_until_timestamp: 7,
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        let edited = BLOCKED.in_group_record(&record).unwrap();
+        let Some(Record::GroupV2(group)) = StorageRecord::decode(edited.as_slice()).unwrap().record
+        else {
+            panic!("not a group");
+        };
+        assert!(group.blocked && !group.whitelisted);
+        assert_eq!(group.muted_until_timestamp, 7);
     }
 
     #[test]

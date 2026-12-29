@@ -90,7 +90,7 @@ use crate::model::profile::{AvatarEdit, ProfileEdit};
 use crate::serde::serde_profile_key;
 // Imported by name because `storage_record` in this module already refers to
 // the protobuf module of the same name.
-use super::chat_responses::{apply_chat_response, group_id, respond, Standing};
+use super::chat_responses::{apply_chat_response, group_id, respond, ChatChanges, Standing};
 use super::storage::{
     contact_profile_key, is_sticker_pack_pointer, merge_contact_from_snapshot,
     pending_publish_intent,
@@ -678,6 +678,11 @@ impl<S: Store> Manager<S, Registered> {
             Some(stored) => decrypt_group(&master_key_bytes, stored)?,
             None => fetch_group(&mut groups_manager, &mut csprng, &master_key_bytes).await?,
         };
+        let group = Group {
+            // As in the storage record below.
+            whitelisted: true,
+            ..group.into()
+        };
         self.store.save_group(master_key_bytes, group).await?;
         if let Some(bytes) = avatar {
             self.cache_uploaded_group_avatar(&master_key_bytes, bytes, &avatar_path)
@@ -936,27 +941,45 @@ impl<S: Store> Manager<S, Registered> {
     /// this account for it; the stored copy is edited to say we are gone, and the
     /// storage-service record stays in the manifest until group records can be
     /// edited. The returned context is the caller's to send, as with `update_group`.
+    ///
+    /// `None` when there is nobody to tell: this account wasn't in the group, or it
+    /// was invited by phone number. The members would learn from that one which
+    /// account the number belongs to, so only our own devices are told, as on
+    /// Signal-Desktop.
     pub async fn leave_group(
         &mut self,
         master_key_bytes: &GroupMasterKeyBytes,
         promote_to_admin: &[Aci],
-    ) -> Result<GroupContextV2, Error<S::Error>> {
+    ) -> Result<Option<GroupContextV2>, Error<S::Error>> {
         let started = edit_time();
         let progress = self.state.queue_progress.clone();
         progress.until_read_for_edit().await?;
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let _moving = progress.moving(master_key_bytes).await;
         let self_aci = self.state.data.service_ids.aci();
+        let self_pni = self.state.data.service_ids.pni();
         let local = self.stored_group(master_key_bytes).await?;
-        let pending_self = local.is_pending(ServiceId::from(self_aci));
-        if !pending_self && !local.is_member(self_aci) {
-            return Err(Error::NotAGroupMember);
+        if local.needs_hydration {
+            fetch_and_store_group(
+                &self.store,
+                &mut groups_manager,
+                &progress,
+                *master_key_bytes,
+                Some(local),
+                self_aci,
+            )
+            .await?;
         }
-        if !pending_self && leave_orphans_the_group(&local, self_aci, promote_to_admin) {
+        let moving = progress.moving(master_key_bytes).await;
+        let local = self.stored_group(master_key_bytes).await?;
+        let invitation = local.own_invitation(self_aci, self_pni);
+        if invitation.is_none() && !local.is_member(self_aci) {
+            return Ok(None);
+        }
+        if invitation.is_none() && leave_orphans_the_group(&local, self_aci, promote_to_admin) {
             return Err(Error::LastAdminMustPromote);
         }
 
-        let (context, _) = self
+        let applied = self
             .apply_group_change(
                 &mut groups_manager,
                 master_key_bytes,
@@ -966,19 +989,55 @@ impl<S: Store> Manager<S, Registered> {
                     leave_actions(
                         operations,
                         self_aci,
-                        pending_self,
+                        invitation,
                         promote_to_admin,
                         base.next_version(),
                     )
                 },
             )
-            .await?;
+            .await;
+        let context = match applied {
+            Ok((context, _)) => Some(context),
+            Err(Error::ServiceError(ServiceError::Unauthorized | ServiceError::NotFoundError))
+                if matches!(
+                    fetch_newest_group::<S::Error>(
+                        &mut groups_manager,
+                        *master_key_bytes,
+                        None,
+                        self_aci
+                    )
+                    .await?,
+                    Newest::Refused(_)
+                ) =>
+            {
+                debug!("already out of the group, unknown to our copy of it");
+                None
+            }
+            Err(error) => return Err(error),
+        };
 
         // Read again: a conflict brings the copy up.
         let mut left = self.stored_group(master_key_bytes).await?;
-        left.mark_left(self_aci, promote_to_admin, context.revision);
+        match &context {
+            Some(context) => left.mark_left(self_aci, promote_to_admin, context.revision),
+            None => left.mark_denied(self_aci),
+        }
+        if let Some(invitation) = invitation {
+            left.pending_members
+                .retain(|pending| pending.service_id() != invitation);
+        }
         save_left(&self.store, &progress, *master_key_bytes, left).await?;
-        Ok(context)
+        drop(moving);
+
+        let Some(context) = context else {
+            return Ok(None);
+        };
+        if matches!(invitation, Some(ServiceId::Pni(_))) {
+            self.send_best_effort_sync(sent_group_change(context, started), "declined invitation")
+                .await;
+            return Ok(None);
+        }
+        Ok(Some(context))
     }
 
     async fn stored_group(
@@ -1592,7 +1651,7 @@ impl<S: Store> Manager<S, Registered> {
                                         ));
                                     }
 
-                                    if let Some(notices) = apply_chat_response(
+                                    if let Some(changes) = apply_chat_response(
                                         &mut state.store,
                                         &state.queue_progress,
                                         &content,
@@ -1600,12 +1659,17 @@ impl<S: Store> Manager<S, Registered> {
                                     )
                                     .await
                                     {
-                                        if notices.is_empty() {
+                                        let ChatChanges { notices, groups } = changes;
+                                        if notices.is_empty() && groups.is_empty() {
                                             continue;
                                         }
                                         let at = content.metadata.client_timestamp;
                                         return Some((
-                                            Received::ChatNotices { at, notices },
+                                            Received::ChatNotices {
+                                                at,
+                                                notices,
+                                                groups,
+                                            },
                                             state,
                                         ));
                                     }
@@ -2260,12 +2324,31 @@ impl<S: Store> Manager<S, Registered> {
         service_id: ServiceId,
         blocked: bool,
     ) -> Result<(), Error<S::Error>> {
-        let response = if blocked {
-            MessageRequestResponseType::Block
-        } else {
-            MessageRequestResponseType::Accept
-        };
-        self.respond_to_chat(service_id, response).await
+        self.respond_to_chat(service_id, block_response(blocked))
+            .await
+    }
+
+    /// Block or unblock a group, with the same effects as
+    /// [`set_blocked`](Self::set_blocked). Published by
+    /// [`push_pending_group_records`](Self::push_pending_group_records).
+    ///
+    /// The official clients also leave a group they block; that is
+    /// [`leave_group`](Self::leave_group), the caller's to run. After an unblock,
+    /// [`hydrate_groups`](Self::hydrate_groups) brings the group up to date.
+    pub async fn set_group_blocked(
+        &mut self,
+        master_key: GroupMasterKeyBytes,
+        blocked: bool,
+    ) -> Result<(), Error<S::Error>> {
+        let response = block_response(blocked);
+        self.edit_group_for_publish(master_key, |group| {
+            let (next, _) = respond(Standing::of_group(group), response, false);
+            next.apply_to_group(group);
+        })
+        .await?;
+        self.send_best_effort_sync(group_request_response(master_key, response), response)
+            .await;
+        Ok(())
     }
 
     async fn respond_to_chat(
@@ -4008,6 +4091,38 @@ fn session_retry_context(envelope: &libsignal_service::proto::Envelope) -> Optio
     })
 }
 
+fn block_response(blocked: bool) -> MessageRequestResponseType {
+    if blocked {
+        MessageRequestResponseType::Block
+    } else {
+        MessageRequestResponseType::Accept
+    }
+}
+
+fn group_request_response(
+    master_key: GroupMasterKeyBytes,
+    response: MessageRequestResponseType,
+) -> sync_message::MessageRequestResponse {
+    sync_message::MessageRequestResponse {
+        group_id: Some(group_id(master_key)),
+        r#type: Some(response.into()),
+        ..Default::default()
+    }
+}
+
+/// A group change of ours as our other devices are told of it, sent to nobody else.
+fn sent_group_change(context: GroupContextV2, timestamp: u64) -> sync_message::Sent {
+    sync_message::Sent {
+        timestamp: Some(timestamp),
+        message: Some(DataMessage {
+            timestamp: Some(timestamp),
+            group_v2: Some(context),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 fn message_request_response(
     aci: Aci,
     response: MessageRequestResponseType,
@@ -4376,7 +4491,7 @@ fn group_members_actions<E: std::error::Error>(
 fn leave_actions<E: std::error::Error>(
     operations: &GroupOperations,
     self_aci: Aci,
-    pending_self: bool,
+    invitation: Option<ServiceId>,
     promote_to_admin: &[Aci],
     version: u32,
 ) -> Result<group_change::Actions, Error<E>> {
@@ -4384,10 +4499,10 @@ fn leave_actions<E: std::error::Error>(
         version,
         ..Default::default()
     };
-    if pending_self {
+    if let Some(invitation) = invitation {
         actions
             .delete_members_pending_profile_key
-            .push(operations.build_remove_pending_member_action(ServiceId::from(self_aci))?);
+            .push(operations.build_remove_pending_member_action(invitation)?);
         return Ok(actions);
     }
     for aci in promote_to_admin {
@@ -5647,12 +5762,13 @@ mod tests {
             GroupMasterKey::new([7u8; 32]),
         ));
         let me = Aci::from(Uuid::from_u128(1));
-        let pending = leave_actions::<std::io::Error>(&operations, me, true, &[], 2).unwrap();
+        let pending =
+            leave_actions::<std::io::Error>(&operations, me, Some(me.into()), &[], 2).unwrap();
         assert_eq!(pending.delete_members_pending_profile_key.len(), 1);
         assert!(pending.delete_members.is_empty());
 
         let heir = Aci::from(Uuid::from_u128(2));
-        let full = leave_actions::<std::io::Error>(&operations, me, false, &[heir], 2).unwrap();
+        let full = leave_actions::<std::io::Error>(&operations, me, None, &[heir], 2).unwrap();
         assert_eq!(full.delete_members.len(), 1);
         assert_eq!(full.modify_member_roles.len(), 1);
     }
@@ -6266,6 +6382,17 @@ mod tests {
             assert_eq!(message.thread_aci, Some(uuid.to_string()));
             assert_eq!(message.thread_aci_binary, Some(uuid.as_bytes().to_vec()));
             assert_eq!(message.group_id, None);
+        }
+
+        #[test]
+        fn a_group_block_names_only_the_group() {
+            let message = group_request_response(GROUP, block_response(true));
+            assert_eq!(message.r#type(), MessageRequestResponseType::Block);
+            assert_eq!(message.group_id, Some(group_id(GROUP)));
+            assert_eq!(
+                (message.thread_aci, message.thread_aci_binary),
+                (None, None)
+            );
         }
 
         #[test]
