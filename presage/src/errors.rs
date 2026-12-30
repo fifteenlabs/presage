@@ -109,6 +109,9 @@ pub enum Error<S: std::error::Error> {
     EmptyGroupMembersUpdate,
     #[error("this account is not in the group")]
     NotAGroupMember,
+    /// It was turned off or reset, or this account is banned from the group.
+    #[error("the group link doesn't let this account in")]
+    GroupLinkNotActive,
     #[error("leaving would leave the group without an administrator; promote someone first")]
     LastAdminMustPromote,
     #[error("unknown recipient")]
