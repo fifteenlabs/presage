@@ -59,6 +59,10 @@ pub enum Error<S: std::error::Error> {
     /// account record, and Signal keeps no mute or block for it anywhere.
     #[error("Note to Self cannot be muted or blocked")]
     NoteToSelfHasNoContactRecord,
+    /// Contacts are stored and published by ACI, so a chat known only by its
+    /// PNI has nowhere to keep a mute, block or archive.
+    #[error("a chat known only by its phone number identity cannot be muted, blocked or archived")]
+    PniHasNoContactRecord,
     /// Empty, or longer than Signal's 32-grapheme limit — the same rule every
     /// official client enforces before a folder reaches the storage service.
     #[error("chat folder name is empty or longer than 32 graphemes")]
