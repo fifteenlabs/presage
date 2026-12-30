@@ -177,12 +177,13 @@ impl<S: Store> Manager<S, Registered> {
         let progress = self.state.queue_progress.clone();
         progress.until_read_for_edit().await?;
         let self_aci = self.state.data.service_ids.aci();
+        let stored = self.stored_group(master_key_bytes).await?;
+        if !stored.is_requesting(self_aci) {
+            return Ok(None);
+        }
         let link = &GroupInviteLink {
             master_key: *master_key_bytes,
-            password: self
-                .stored_group(master_key_bytes)
-                .await?
-                .invite_link_password,
+            password: stored.invite_link_password,
         };
         let operations = GroupOperations::new(secret_params(link));
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
@@ -244,7 +245,22 @@ fn secret_params(link: &GroupInviteLink) -> GroupSecretParams {
     GroupSecretParams::derive_from_master_key(GroupMasterKey::new(link.master_key))
 }
 
+/// The first request after the network changed may go out on a connection that died with
+/// the old one, so it is made again on a new one.
 async fn join_info<E: std::error::Error>(
+    groups_manager: &mut GroupsManager<GroupCredentials>,
+    link: &GroupInviteLink,
+) -> Result<GroupJoinInfo, Error<E>> {
+    match ask_join_info(groups_manager, link).await {
+        Err(Error::ServiceError(ServiceError::Http(error))) => {
+            debug!(error = %error.without_url(), "asking about a group link again");
+            ask_join_info(groups_manager, link).await
+        }
+        answered => answered,
+    }
+}
+
+async fn ask_join_info<E: std::error::Error>(
     groups_manager: &mut GroupsManager<GroupCredentials>,
     link: &GroupInviteLink,
 ) -> Result<GroupJoinInfo, Error<E>> {
@@ -258,7 +274,15 @@ async fn join_info<E: std::error::Error>(
         Err(ServiceError::Unauthorized | ServiceError::NotFoundError) => {
             Err(Error::GroupLinkNotActive)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(without_password(error).into()),
+    }
+}
+
+/// The URL of a failed request about a link has its password, and errors get logged.
+fn without_password(error: ServiceError) -> ServiceError {
+    match error {
+        ServiceError::Http(error) => ServiceError::Http(error.without_url()),
+        error => error,
     }
 }
 
@@ -286,7 +310,7 @@ async fn change_through_link<E: std::error::Error>(
                 debug!("the group moved under a change through its link; rebuilding it");
             }
             Err(ServiceError::GroupChangeForbidden) => return Err(Error::GroupLinkNotActive),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(without_password(error).into()),
         }
     }
 }

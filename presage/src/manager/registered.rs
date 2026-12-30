@@ -1052,6 +1052,56 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(context))
     }
 
+    /// Bring the stored group to its newest version, and say whether that changed it.
+    ///
+    /// Whoever asks to join can't tell the members, so nothing else brings their request:
+    /// Signal's clients do this whenever a group is opened.
+    pub async fn refresh_group(
+        &self,
+        master_key_bytes: &GroupMasterKeyBytes,
+    ) -> Result<bool, Error<S::Error>> {
+        let started = edit_time();
+        let progress = self.state.queue_progress.clone();
+        progress.until_read_for_edit().await?;
+        let self_aci = self.state.data.service_ids.aci();
+        let local = self.stored_group(master_key_bytes).await?;
+        let waiting = local.is_requesting(self_aci);
+        if !waiting && !local.is_active(self_aci) {
+            return Ok(false);
+        }
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let newest = fetch_newest_group::<S::Error>(
+            &mut groups_manager,
+            *master_key_bytes,
+            Some(local),
+            self_aci,
+        )
+        .await?;
+
+        let _moving = progress.moving(master_key_bytes).await;
+        let stored = self.stored_group(master_key_bytes).await?;
+        let group = match newest {
+            Newest::State(group) if stored.is_current_at(group.revision) => return Ok(false),
+            Newest::State(group) if stored.is_member(self_aci) => {
+                self.catch_up_group_for_edit(
+                    &mut groups_manager,
+                    master_key_bytes,
+                    group.revision,
+                    started,
+                )
+                .await?;
+                return Ok(true);
+            }
+            Newest::State(group) => group,
+            // The server shows a group to nobody who only asked to join it.
+            Newest::Refused(_) if waiting => return Ok(false),
+            Newest::Refused(Some(left)) => left,
+            Newest::Refused(None) => return Ok(false),
+        };
+        save_newest(&self.store, &progress, *master_key_bytes, group).await?;
+        Ok(true)
+    }
+
     pub(super) async fn stored_group(
         &self,
         master_key_bytes: &GroupMasterKeyBytes,
