@@ -190,6 +190,29 @@ fn backup_body_ranges_to_wire(text: Option<&backup::Text>) -> Vec<BodyRange> {
         .collect()
 }
 
+/// Signal-Android's marker for a quoted view-once; the wire's `Quote.Type` has no value for one.
+const VIEW_ONCE_CONTENT_TYPE: &str = "application/x-signal-view-once";
+
+fn backup_quote_attachments(q: &backup::Quote) -> Vec<data_message::quote::QuotedAttachment> {
+    if q.r#type() == backup::quote::Type::ViewOnce {
+        return vec![data_message::quote::QuotedAttachment {
+            content_type: Some(VIEW_ONCE_CONTENT_TYPE.to_string()),
+            ..Default::default()
+        }];
+    }
+    q.attachments
+        .iter()
+        .map(|attachment| data_message::quote::QuotedAttachment {
+            content_type: attachment.content_type.clone(),
+            file_name: attachment.file_name.clone(),
+            thumbnail: attachment
+                .thumbnail
+                .as_ref()
+                .map(message_attachment_to_pointer),
+        })
+        .collect()
+}
+
 /// Converts a backup `Quote` to a wire-format `DataMessage::Quote`. Returns `None` if the
 /// quoted author can't be resolved to an ACI (required by the wire format).
 fn backup_quote_to_dm_quote(
@@ -210,9 +233,9 @@ fn backup_quote_to_dm_quote(
         author_aci: Some(author_aci.service_id_string()),
         author_aci_binary: Some(author_aci_bytes.to_vec()),
         text: q.text.as_ref().map(|t| t.body.clone()),
+        attachments: backup_quote_attachments(q),
         body_ranges: backup_body_ranges_to_wire(q.text.as_ref()),
         r#type: Some(dm_type),
-        ..Default::default()
     })
 }
 
@@ -261,8 +284,12 @@ fn reactions_to_contents(
         .unwrap_or(our_aci);
     let parent_author_aci_bytes = Into::<Uuid>::into(parent_author_aci).into_bytes();
 
+    // Clients export either a timestamp or an index here, so only the order means anything.
+    let mut reactions: Vec<&backup::Reaction> = reactions.iter().collect();
+    reactions.sort_by_key(|reaction| reaction.sort_order);
+
     reactions
-        .iter()
+        .into_iter()
         .filter_map(|reaction| {
             let author = recipients.get(&reaction.author_id)?.service_id?;
             let dm_reaction = DataMessage {
@@ -2179,6 +2206,104 @@ mod tests {
             quote.body_ranges[0].associated_value,
             Some(AssociatedValue::MentionAciBinary(vec![1u8; 16]))
         );
+    }
+
+    fn imported_quote(quote: backup::Quote) -> data_message::Quote {
+        incoming_data_message(&backup::StandardMessage {
+            quote: Some(backup::Quote {
+                author_id: 1,
+                ..quote
+            }),
+            ..Default::default()
+        })
+        .quote
+        .expect("quote")
+    }
+
+    #[test]
+    fn a_quote_keeps_its_attachments() {
+        let quote = imported_quote(backup::Quote {
+            attachments: vec![
+                backup::quote::QuotedAttachment {
+                    content_type: Some("video/mp4".to_string()),
+                    file_name: Some("clip.mp4".to_string()),
+                    thumbnail: Some(transit_photo("k-1")),
+                },
+                backup::quote::QuotedAttachment {
+                    content_type: Some("application/pdf".to_string()),
+                    file_name: None,
+                    thumbnail: None,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let [video, pdf] = quote.attachments.as_slice() else {
+            panic!("expected two attachments, got {:?}", quote.attachments);
+        };
+        assert_eq!(video.content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(video.file_name.as_deref(), Some("clip.mp4"));
+        let thumbnail = video.thumbnail.as_ref().expect("a thumbnail");
+        assert_eq!(thumbnail.content_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(
+            thumbnail.attachment_identifier,
+            Some(AttachmentIdentifier::CdnKey("k-1".to_string()))
+        );
+        assert_eq!(pdf.content_type.as_deref(), Some("application/pdf"));
+        assert_eq!(pdf.thumbnail, None);
+    }
+
+    #[test]
+    fn a_quote_whose_target_the_phone_never_found_is_kept_without_an_id() {
+        let quote = imported_quote(backup::Quote {
+            target_sent_timestamp: None,
+            text: Some(mention_text()),
+            ..Default::default()
+        });
+
+        assert_eq!(quote.id, None);
+        assert!(quote.author_aci.is_some());
+        assert_eq!(quote.text.as_deref(), Some("\u{FFFC} hi"));
+    }
+
+    #[test]
+    fn a_quote_of_a_view_once_is_marked_by_its_content_type() {
+        let quote = imported_quote(backup::Quote {
+            r#type: backup::quote::Type::ViewOnce as i32,
+            ..Default::default()
+        });
+
+        let [attachment] = quote.attachments.as_slice() else {
+            panic!("expected one attachment, got {:?}", quote.attachments);
+        };
+        assert_eq!(
+            attachment.content_type.as_deref(),
+            Some(VIEW_ONCE_CONTENT_TYPE)
+        );
+    }
+
+    #[test]
+    fn reactions_are_imported_in_their_sort_order() {
+        let reaction = |emoji: &str, sent_timestamp, sort_order| backup::Reaction {
+            emoji: emoji.to_string(),
+            author_id: 1,
+            sent_timestamp,
+            sort_order,
+        };
+        let mut item = incoming_item();
+        item.item = Some(Item::StandardMessage(backup::StandardMessage {
+            reactions: vec![
+                reaction("b", 1700000500000, 2),
+                reaction("a", 1700000600000, 1),
+            ],
+            ..Default::default()
+        }));
+
+        let emojis: Vec<String> = imported(&item)
+            .iter()
+            .filter_map(|row| row_message(row)?.reaction.as_ref()?.emoji.clone())
+            .collect();
+        assert_eq!(emojis, ["a", "b"]);
     }
 
     #[test]
