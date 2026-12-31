@@ -24,8 +24,8 @@ use libsignal_service::{
     },
     prelude::{ProtobufMessage, ServiceError},
     proto::{
-        self, group_change::Actions, sync_message::Content as SyncContent, DataMessage,
-        GroupContextV2, SyncMessage,
+        self, group_change::Actions, sync_message, sync_message::Content as SyncContent,
+        DataMessage, GroupContextV2, SyncMessage,
     },
     protocol::{Aci, ServiceId},
     websocket::{Identified, SignalWebSocket},
@@ -957,14 +957,30 @@ pub(super) fn posted_message(body: &ContentBody) -> Option<&DataMessage> {
 
 fn group_context(body: &ContentBody) -> Option<&GroupContextV2> {
     match body {
-        ContentBody::StoryMessage(story) => story.group.as_ref(),
+        ContentBody::StoryMessage(story)
+        | ContentBody::SynchronizeMessage(SyncMessage {
+            content:
+                Some(SyncContent::Sent(sync_message::Sent {
+                    story_message: Some(story),
+                    ..
+                })),
+            ..
+        }) => story.group.as_ref(),
         _ => posted_message(body)?.group_v2.as_ref(),
     }
 }
 
 fn group_context_mut(body: &mut ContentBody) -> Option<&mut GroupContextV2> {
     match body {
-        ContentBody::StoryMessage(story) => story.group.as_mut(),
+        ContentBody::StoryMessage(story)
+        | ContentBody::SynchronizeMessage(SyncMessage {
+            content:
+                Some(SyncContent::Sent(sync_message::Sent {
+                    story_message: Some(story),
+                    ..
+                })),
+            ..
+        }) => story.group.as_mut(),
         _ => data_message_mut(body)?.group_v2.as_mut(),
     }
 }
@@ -1581,6 +1597,35 @@ mod tests {
             });
             assert!(!ignored(sent, &without_us, us()));
         }
+    }
+
+    #[test]
+    fn a_story_names_its_group_whoever_posted_it() {
+        let context = GroupContextV2 {
+            master_key: Some(KEY.to_vec()),
+            revision: Some(5),
+            group_change: None,
+        };
+        let story = StoryMessage {
+            group: Some(context.clone()),
+            ..Default::default()
+        };
+        let sent = |story_message| {
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(SyncContent::Sent(sync_message::Sent {
+                    story_message,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+
+        for mut body in [ContentBody::StoryMessage(story.clone()), sent(Some(story))] {
+            assert_eq!(group_context(&body), Some(&context));
+            assert_eq!(group_context_mut(&mut body), Some(&mut context.clone()));
+        }
+        assert_eq!(group_context(&sent(Some(StoryMessage::default()))), None);
+        assert_eq!(group_context(&sent(None)), None);
     }
 
     #[test]
